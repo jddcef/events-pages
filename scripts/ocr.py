@@ -28,8 +28,10 @@ IMAGE_TYPES = {"image/jpeg", "image/png", "image/webp", "image/gif", "image/heic
 class Extract:
     text: str = ""
     lines: list[tuple[str, float]] = field(default_factory=list)  # (line text, height)
-    poster_jpeg: bytes | None = None
+    poster_jpeg: bytes | None = None   # shrunk copy, sent to the AI model
     note: str = ""            # what happened, for the PR body
+    original: bytes | None = None      # the file exactly as sent, kept for the site
+    ext: str = ""             # its file extension
 
 
 def _jpeg(img, max_side: int, max_bytes: int | None = None) -> bytes:
@@ -83,6 +85,11 @@ def _ocr_space(jpeg: bytes, name: str) -> tuple[str, list[tuple[str, float]], st
 def from_image(data: bytes, name: str) -> Extract:
     from PIL import Image
     try:
+        import pillow_heif  # iPhone photos (HEIC), if installed
+        pillow_heif.register_heif_opener()
+    except ImportError:
+        pass
+    try:
         img = Image.open(io.BytesIO(data))
         img.load()
     except Exception as exc:
@@ -91,7 +98,8 @@ def from_image(data: bytes, name: str) -> Extract:
     upload = poster if len(poster) <= MAX_UPLOAD else _jpeg(img, 1200, MAX_UPLOAD)
     text, lines, err = _ocr_space(upload, name)
     note = f"`{name}`: " + (err or f"read {len(text)} characters by OCR")
-    return Extract(text, lines, poster, note)
+    ext = (img.format or "jpeg").lower().replace("jpeg", "jpg")
+    return Extract(text, lines, poster, note, data, ext)
 
 
 def from_pdf(data: bytes, name: str) -> Extract:
@@ -106,11 +114,12 @@ def from_pdf(data: bytes, name: str) -> Extract:
     poster = _jpeg(first, POSTER_MAX_SIDE, 450_000) if first else None
     if len(text) >= 40:  # a digital PDF: real text, no OCR needed
         return Extract(text, [(ln.strip(), 0) for ln in text.splitlines() if ln.strip()], poster,
-                       f"`{name}`: read text from PDF")
+                       f"`{name}`: read text from PDF", data, "pdf")
     if first is None:
         return Extract(note=f"`{name}`: empty PDF")
     t, lines, err = _ocr_space(_jpeg(first, 1600, MAX_UPLOAD), name)  # scanned: OCR page 1
-    return Extract(t, lines, poster, f"`{name}`: " + (err or f"scanned PDF, read {len(t)} characters by OCR"))
+    return Extract(t, lines, poster, f"`{name}`: " + (err or f"scanned PDF, read {len(t)} characters by OCR"),
+                   data, "pdf")
 
 
 def from_attachments(msg) -> list[Extract]:

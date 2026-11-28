@@ -28,13 +28,14 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
-      - run: pip install pyyaml
+      - run: pip install pyyaml pillow pypdfium2 pillow-heif
       - id: pages
         uses: actions/configure-pages@v6
       - name: Build
         env:
           BASE_PATH: ${{ steps.pages.outputs.base_path }}
           SITE_NAME: Parish Events
+          SITE_URL: https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}
         run: python scripts/build.py
       - uses: actions/upload-pages-artifact@v5
         with:

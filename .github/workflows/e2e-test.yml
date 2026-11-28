@@ -53,7 +53,7 @@ jobs:
         with:
           python-version: "3.12"
 
-      - run: pip install pyyaml pillow pypdfium2 pymap aiosmtpd
+      - run: pip install pyyaml pillow pypdfium2 pillow-heif pymap aiosmtpd
 
       - name: Start a throwaway mail server and SMTP catcher
         run: |

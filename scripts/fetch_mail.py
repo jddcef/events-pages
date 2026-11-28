@@ -177,13 +177,19 @@ def handle_submission(msg, key: str, parishes: dict, dioceses: dict, report: lis
         path = event_path(event)
     else:
         path = EVENTS / "_unsorted" / f"{event.get('date', 'undated')}-{slugify(event.get('title') or 'event')}.yml"
-    poster = next((x.poster_jpeg for x in extracts if x.poster_jpeg), None)
-    if poster:
-        event["poster"] = path.with_suffix(".jpg").name
+    # Keep the poster exactly as sent (photo, PNG or PDF); the build makes display copies.
+    poster_ex = next((x for x in extracts if x.original and x.poster_jpeg), None)
+    poster, poster_path = None, None
+    if poster_ex:
+        big = len(poster_ex.original) > 10_000_000  # keep the repo lean: huge files are stored shrunk
+        poster = poster_ex.poster_jpeg if big else poster_ex.original
+        poster_path = path.with_suffix(".jpg" if big else "." + poster_ex.ext)
+        event["poster"] = poster_path.name
     rel = path.relative_to(ROOT).as_posix()
     admins = dioceses.get(event.get("diocese", ""), {}).get("admins", [])
     meta = {"key": key, "sender": addr, "verified": ok, "mode": mode, "parish": event.get("parish", ""),
-            "diocese": event.get("diocese", ""), "file": rel, "msgid": msg.get("Message-ID", "")}
+            "diocese": event.get("diocese", ""), "file": rel, "msgid": msg.get("Message-ID", ""),
+            "poster": poster_path.relative_to(ROOT).as_posix() if poster_path else ""}
 
     status = {"self": "Waiting for the sender to reply **YES** to the preview email.",
               "admin": f"Waiting for a diocese admin to reply **APPROVE** ({', '.join(admins) or 'no admins listed for this diocese'}). "
@@ -211,8 +217,8 @@ def handle_submission(msg, key: str, parishes: dict, dioceses: dict, report: lis
         path.write_text(dump_event(event), encoding="utf-8")
         files = [rel]
         if poster:
-            path.with_suffix(".jpg").write_bytes(poster)
-            files.append(path.with_suffix(".jpg").relative_to(ROOT).as_posix())
+            poster_path.write_bytes(poster)
+            files.append(poster_path.relative_to(ROOT).as_posix())
         sh("git", "add", *files)
         sh("git", "commit", "-q", "-m", f"Add event: {event.get('title', 'untitled')}")
         sh("git", "push", "-q", "--force", "-u", "origin", branch)
@@ -268,8 +274,7 @@ def publish(pr: dict, meta: dict, parishes: dict, report: list, note: str):
 
 def remove_published(meta: dict, report: list):
     on_main()
-    files = [meta["file"]] + [f for f in [meta["file"][:-4] + ".jpg"] if (ROOT / f).exists()]
-    files = [f for f in files if (ROOT / f).exists()]
+    files = [f for f in (meta["file"], meta.get("poster") or meta["file"][:-4] + ".jpg") if (ROOT / f).exists()]
     if not files:
         report.append(f"{meta['key']}: CANCEL, but the event is no longer on the site")
         return False

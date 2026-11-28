@@ -1,27 +1,94 @@
-:root { --ink: #1f2328; --muted: #656d76; --line: #e5e7eb; --accent: #7a1f3d; --bg: #fbfaf8; }
+:root {
+  --ink: #1E1A24;
+  --muted: #6A6573;
+  --line: #E7E4EA;
+  --surface: #F4F3F6;
+  --bg: #FFFFFF;
+  --brand: #4A2366;
+  --serif: "Alegreya", Georgia, serif;
+  --sans: "Alegreya Sans", system-ui, sans-serif;
+  --gap: clamp(10px, 2.4vw, 18px);
+}
 * { box-sizing: border-box; }
-body { margin: 0; font: 16px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; color: var(--ink); background: var(--bg); }
-header, main, footer { max-width: 44rem; margin: 0 auto; padding: 0 1rem; }
-header { padding-top: 1rem; padding-bottom: .5rem; border-bottom: 1px solid var(--line); }
-.brand { font-weight: 700; color: var(--accent); text-decoration: none; font-size: 1.1rem; }
-h1 { font-size: 1.6rem; margin: 1.2rem 0 .6rem; }
-h2 { font-size: 1.15rem; margin: 1.6rem 0 .3rem; color: var(--accent); }
-h3 { font-size: .9rem; margin: 1rem 0 .2rem; color: var(--muted); text-transform: uppercase; letter-spacing: .03em; }
-a { color: var(--accent); }
-ul.events, ul.dioceses { list-style: none; padding: 0; margin: 0; }
-ul.events li { padding: .55rem 0; border-bottom: 1px solid var(--line); }
-ul.events a { text-decoration: none; color: var(--ink); display: block; }
-.time { color: var(--muted); font-variant-numeric: tabular-nums; margin-right: .3rem; }
-.where { display: block; color: var(--muted); font-size: .9rem; }
-ul.dioceses { columns: 2; }
-ul.dioceses li { padding: .25rem 0; }
-.count { color: var(--muted); font-size: .85rem; }
-.controls { display: flex; gap: .8rem; align-items: center; flex-wrap: wrap; }
-button { background: var(--accent); color: #fff; border: 0; border-radius: .4rem; padding: .55rem .9rem; font: inherit; cursor: pointer; }
-select { font: inherit; padding: .3rem; }
-.status, .empty, .crumb { color: var(--muted); }
-dl { display: grid; grid-template-columns: max-content 1fr; gap: .3rem 1rem; }
-dt { color: var(--muted); }
-dd { margin: 0; }
-footer { color: var(--muted); font-size: .8rem; margin-top: 3rem; padding-top: 1rem; padding-bottom: 2rem; border-top: 1px solid var(--line); }
-img.poster { max-width: 100%; height: auto; border: 1px solid var(--line); border-radius: .4rem; }
+html { -webkit-text-size-adjust: 100%; }
+body { margin: 0; background: var(--bg); color: var(--ink); font: 17px/1.5 var(--sans); }
+a { color: var(--brand); }
+a:focus-visible, button:focus-visible, select:focus-visible { outline: 3px solid var(--brand); outline-offset: 3px; border-radius: 6px; }
+img { display: block; max-width: 100%; }
+
+/* Frame */
+.top, main, .foot { width: min(1080px, 100%); margin: 0 auto; padding-inline: var(--gap); }
+.top { padding-block: 14px 10px; position: sticky; top: 0; background: rgba(255,255,255,.94); backdrop-filter: blur(8px); z-index: 2; border-bottom: 1px solid var(--line); }
+.brand { font: 800 1.45rem/1 var(--serif); color: var(--ink); text-decoration: none; letter-spacing: -.01em; }
+.foot { color: var(--muted); font-size: .9rem; padding-block: 40px 56px; }
+
+h1 { font: 800 clamp(1.7rem, 5vw, 2.3rem)/1.1 var(--serif); margin: 0 0 .4em; letter-spacing: -.01em; }
+.section-title, .month { font: 700 1.25rem/1.2 var(--serif); margin: 1.8em 0 .7em; }
+.month { color: var(--muted); font-size: 1.05rem; }
+
+/* Diocese "stories" */
+.stories { margin: 14px calc(-1 * var(--gap)) 6px; overflow-x: auto; scrollbar-width: none; }
+.stories::-webkit-scrollbar { display: none; }
+.stories ul { display: flex; gap: 18px; list-style: none; margin: 0; padding: 6px var(--gap) 10px; }
+.story { display: grid; justify-items: center; gap: 2px; width: 84px; text-decoration: none; color: var(--ink); text-align: center; }
+.ring { display: grid; place-items: center; width: 76px; height: 76px; border-radius: 50%; border: 3px solid var(--ring); padding: 3px; }
+.ring.big { width: 96px; height: 96px; flex: none; }
+.dot { display: grid; place-items: center; width: 100%; height: 100%; border-radius: 50%; background: var(--surface); font: 700 1.25rem/1 var(--serif); color: var(--brand); }
+.ring.big .dot { font-size: 1.6rem; }
+.story-name { font-weight: 500; font-size: .92rem; line-height: 1.2; margin-top: 4px; }
+.story-count { color: var(--muted); font-size: .78rem; }
+
+/* Near me */
+.near { margin-top: 18px; }
+.controls { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; }
+button { font: 500 1rem var(--sans); background: var(--brand); color: #fff; border: 0; border-radius: 999px; padding: .6em 1.2em; cursor: pointer; }
+select { font: inherit; padding: .3em .4em; border: 1px solid var(--line); border-radius: 8px; background: #fff; }
+.status, .empty { color: var(--muted); }
+
+/* Poster grid */
+.grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: calc(var(--gap) * 1.4) var(--gap); list-style: none; margin: 0; padding: 0; }
+@media (min-width: 640px) { .grid { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+@media (min-width: 1000px) { .grid { grid-template-columns: repeat(4, minmax(0, 1fr)); } }
+.card { display: block; text-decoration: none; color: inherit; }
+.media { position: relative; aspect-ratio: 4 / 5; border-radius: 12px; overflow: hidden; background: var(--surface); }
+.media img { width: 100%; height: 100%; object-fit: cover; }
+.card:hover .media img { filter: brightness(.96); }
+.badge { position: absolute; top: 6px; left: 6px; display: grid; justify-items: center; min-width: 36px; padding: 3px 5px 4px; background: rgba(255,255,255,.95); color: var(--ink); border-radius: 8px; border-bottom: 3px solid var(--ring); line-height: 1; }
+.badge b { font: 800 1.1rem/1 var(--serif); margin: 1px 0 0; }
+.badge small { font-size: .62rem; color: var(--muted); }
+.meta { padding: 8px 2px 0; }
+.meta strong { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; font: 700 1.06rem/1.2 var(--serif); }
+.meta span { display: block; color: var(--muted); font-size: .9rem; line-height: 1.3; margin-top: 2px; }
+
+/* Events without a poster: a card in the season's colour, framed like a prayer card */
+.textcard { position: relative; display: flex; flex-direction: column; justify-content: flex-end; height: 100%; padding: 16px 16px 18px; background: var(--bg); color: var(--fg); }
+.textcard::before { content: ""; position: absolute; inset: 8px; border: 1px solid currentColor; border-radius: 6px; opacity: .35; pointer-events: none; }
+.tc-title { font: 800 clamp(1.25rem, 4.6vw, 1.75rem)/1.02 var(--serif); letter-spacing: -.01em; overflow-wrap: anywhere; }
+.tc-season { font-size: .8rem; opacity: .8; margin-top: 8px; }
+.textcard.big { aspect-ratio: 16 / 10; border-radius: 14px; padding: 24px; }
+@media (min-width: 860px) { .textcard.big { aspect-ratio: 4 / 5; padding: 28px; } }
+.textcard.big::before { inset: 12px; }
+.textcard.big .tc-title { font-size: clamp(2rem, 8vw, 3rem); }
+
+/* Diocese header */
+.profile { display: flex; gap: 20px; align-items: center; margin: 22px 0 6px; }
+.profile h1 { margin: 0; }
+.profile p { margin: 2px 0 0; color: var(--muted); }
+.more { margin-top: 28px; }
+
+/* Event page */
+.event { display: grid; gap: 22px; margin-top: 18px; }
+@media (min-width: 860px) { .event { grid-template-columns: minmax(0, 1.05fr) minmax(0, 1fr); gap: 40px; align-items: start; } .hero { position: sticky; top: 72px; } }
+.hero { margin: 0; }
+.hero img { width: 100%; border-radius: 14px; border: 1px solid var(--line); }
+.hero figcaption { font-size: .88rem; margin-top: 8px; }
+.crumb { margin: 0 0 6px; }
+.details dl { display: grid; grid-template-columns: max-content 1fr; gap: 6px 16px; margin: 16px 0; }
+.details dt { color: var(--muted); }
+.details dd { margin: 0; }
+.details p { max-width: 62ch; }
+.actions { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 22px; }
+.btn { display: inline-block; padding: .55em 1.1em; border: 1.5px solid var(--ink); border-radius: 999px; color: var(--ink); text-decoration: none; font-weight: 500; }
+.btn.wa { background: #1F8F55; border-color: #1F8F55; color: #fff; }
+
+@media (prefers-reduced-motion: no-preference) { .card .media img { transition: filter .15s; } }
