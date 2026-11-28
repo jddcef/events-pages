@@ -84,7 +84,8 @@ def extract(subject: str, body: str, extracts, parishes: dict, today: dt.date) -
                 errors.append(f"{model}: no JSON in answer")
                 continue
             fields = {k: str(obj[k]).strip() for k in KEYS if obj.get(k) not in (None, "", "null")}
-            return fields, f"AI: read by `{data.get('model', model)}`"
+            note = f"AI: read by `{data.get('model', model)}`"
+            return fields, note + (f" (after: {'; '.join(errors)})" if errors else "")
         except Exception as exc:  # try the next model
             errors.append(f"{model}: {str(exc)[:120]}")
     return {}, "AI: no answer (" + "; ".join(errors) + ")"
