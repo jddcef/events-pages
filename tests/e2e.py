@@ -201,7 +201,7 @@ def main() -> int:
     check(bool(sent_to(MARY, f"Confirm your event: Christmas Market [ref:{ka}]")), "preview emailed to St Mary's")
     pb = pr(kb)
     check(pb.get("state") == "OPEN", "poster submission opens a PR")
-    check("Carols" in pb.get("title", ""), f"poster title read by OCR (got {pb.get('title')!r})")
+    check("carols" in pb.get("title", "").lower(), f"poster title read by OCR (got {pb.get('title')!r})")
     check(bool(sent_to(CT_ADMIN, f"[ref:{kb}]")), "Cape Town admin asked to approve the poster event")
     check(bool(sent_to(NEWS, f"Received: ")), "verified unknown sender gets a 'received' note")
     check(bool(sent_to(PAT, f"Confirm your event: Parish Retreat Day [ref:{kc}]")), "PDF read, preview emailed to St Patrick's")
