@@ -1,0 +1,7 @@
+# One entry per diocese. `id` is used in folder names and URLs.
+- id: cape-town
+  name: Cape Town
+- id: johannesburg
+  name: Johannesburg
+- id: durban
+  name: Durban

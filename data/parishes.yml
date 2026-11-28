@@ -1,0 +1,46 @@
+# One entry per parish. Coordinates are looked up from here so that
+# submitters never have to send them. `emails` is optional: a submission
+# from one of these addresses is marked as a known sender in the pull request.
+- id: st-marys-rondebosch
+  name: St Mary's
+  place: Rondebosch
+  diocese: cape-town
+  lat: -33.9580
+  lng: 18.4750
+  emails: [office@stmarys-rondebosch.example]
+
+- id: st-josephs-observatory
+  name: St Joseph's
+  place: Observatory
+  diocese: cape-town
+  lat: -33.9380
+  lng: 18.4700
+
+- id: holy-cross-stellenbosch
+  name: Holy Cross
+  place: Stellenbosch
+  diocese: cape-town
+  lat: -33.9340
+  lng: 18.8600
+
+- id: st-patricks-melville
+  name: St Patrick's
+  place: Melville
+  diocese: johannesburg
+  lat: -26.1760
+  lng: 28.0080
+  emails: [secretary@stpatricks-melville.example]
+
+- id: christ-the-king-soweto
+  name: Christ the King
+  place: Soweto
+  diocese: johannesburg
+  lat: -26.2490
+  lng: 27.8540
+
+- id: st-annes-berea
+  name: St Anne's
+  place: Berea
+  diocese: durban
+  lat: -29.8470
+  lng: 31.0050

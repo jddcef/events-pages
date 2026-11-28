@@ -1,0 +1,58 @@
+# Checks the submissions mailbox and opens a pull request per event email.
+# Needs repository secrets: IMAP_HOST, IMAP_USER, IMAP_PASSWORD
+# and Settings → Actions → General → "Allow GitHub Actions to create and approve pull requests".
+name: Ingest submissions
+
+on:
+  schedule:
+    - cron: "17 * * * *"   # hourly, off the top of the hour (scheduled runs can be late)
+  workflow_dispatch:        # "Run workflow" button for testing
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+
+concurrency:
+  group: ingest
+  cancel-in-progress: false
+
+jobs:
+  ingest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - run: pip install pyyaml
+
+      - name: Configure git
+        run: |
+          git config user.name  "events-bot"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+      - name: Fetch mail and open pull requests
+        env:
+          IMAP_HOST: ${{ secrets.IMAP_HOST }}
+          IMAP_USER: ${{ secrets.IMAP_USER }}
+          IMAP_PASSWORD: ${{ secrets.IMAP_PASSWORD }}
+          GH_TOKEN: ${{ github.token }}
+        run: python scripts/fetch_mail.py
+
+      # Scheduled workflows are switched off after 60 days without repo activity.
+      # A tiny monthly commit keeps them alive through quiet spells.
+      - name: Keep-alive
+        if: always()
+        run: |
+          f=.github/heartbeat
+          if [ ! -f $f ] || [ $(( $(date +%s) - $(git log -1 --format=%ct -- $f 2>/dev/null || echo 0) )) -gt 2592000 ]; then
+            git checkout -q main
+            date -u +%FT%TZ > $f
+            git add $f && git commit -q -m "Keep scheduled workflows active [skip ci]" && git push -q origin main
+          fi

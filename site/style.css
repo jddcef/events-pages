@@ -1,0 +1,26 @@
+:root { --ink: #1f2328; --muted: #656d76; --line: #e5e7eb; --accent: #7a1f3d; --bg: #fbfaf8; }
+* { box-sizing: border-box; }
+body { margin: 0; font: 16px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; color: var(--ink); background: var(--bg); }
+header, main, footer { max-width: 44rem; margin: 0 auto; padding: 0 1rem; }
+header { padding-top: 1rem; padding-bottom: .5rem; border-bottom: 1px solid var(--line); }
+.brand { font-weight: 700; color: var(--accent); text-decoration: none; font-size: 1.1rem; }
+h1 { font-size: 1.6rem; margin: 1.2rem 0 .6rem; }
+h2 { font-size: 1.15rem; margin: 1.6rem 0 .3rem; color: var(--accent); }
+h3 { font-size: .9rem; margin: 1rem 0 .2rem; color: var(--muted); text-transform: uppercase; letter-spacing: .03em; }
+a { color: var(--accent); }
+ul.events, ul.dioceses { list-style: none; padding: 0; margin: 0; }
+ul.events li { padding: .55rem 0; border-bottom: 1px solid var(--line); }
+ul.events a { text-decoration: none; color: var(--ink); display: block; }
+.time { color: var(--muted); font-variant-numeric: tabular-nums; margin-right: .3rem; }
+.where { display: block; color: var(--muted); font-size: .9rem; }
+ul.dioceses { columns: 2; }
+ul.dioceses li { padding: .25rem 0; }
+.count { color: var(--muted); font-size: .85rem; }
+.controls { display: flex; gap: .8rem; align-items: center; flex-wrap: wrap; }
+button { background: var(--accent); color: #fff; border: 0; border-radius: .4rem; padding: .55rem .9rem; font: inherit; cursor: pointer; }
+select { font: inherit; padding: .3rem; }
+.status, .empty, .crumb { color: var(--muted); }
+dl { display: grid; grid-template-columns: max-content 1fr; gap: .3rem 1rem; }
+dt { color: var(--muted); }
+dd { margin: 0; }
+footer { color: var(--muted); font-size: .8rem; margin-top: 3rem; padding-top: 1rem; padding-bottom: 2rem; border-top: 1px solid var(--line); }

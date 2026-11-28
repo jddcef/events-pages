@@ -1,0 +1,64 @@
+# Runs the real ingest script against a throwaway mail server on the runner,
+# loaded with sample submissions. It opens REAL pull requests and issues in
+# this repo, so the whole GitHub side can be tested before any mailbox exists.
+# Start it from Actions → "End-to-end test" → Run workflow
+# (or by pushing to the run-e2e branch).
+name: End-to-end test (fake mailbox)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [run-e2e]
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+
+concurrency:
+  group: ingest
+  cancel-in-progress: false
+
+jobs:
+  e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      IMAP_HOST: 127.0.0.1
+      IMAP_PORT: "1143"
+      IMAP_SSL: "0"
+      IMAP_USER: events
+      IMAP_PASSWORD: secret
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - run: pip install pyyaml pymap
+
+      - name: Start a throwaway mail server
+        run: |
+          nohup pymap --port 1143 --no-tls dict --demo-user events --demo-password secret > /tmp/imap.log 2>&1 &
+          for i in $(seq 1 20); do python -c "import imaplib; imaplib.IMAP4('127.0.0.1', 1143)" 2>/dev/null && break; sleep 1; done
+
+      - name: Deliver sample submissions
+        run: python tests/send_test_mail.py
+
+      - name: Configure git
+        run: |
+          git config user.name  "events-bot"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+      - name: Ingest (first run)
+        run: python scripts/fetch_mail.py
+
+      - name: Re-deliver one email and ingest again (should not duplicate)
+        run: |
+          python tests/send_test_mail.py good
+          python scripts/fetch_mail.py
