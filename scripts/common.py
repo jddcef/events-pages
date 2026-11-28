@@ -211,12 +211,14 @@ def extract_free_text(text: str, lines: list[tuple[str, float]], parishes: dict)
     return found
 
 
-def parse_submission(body: str, parishes: dict, subject: str = "", extracts=(), default_parish: str | None = None):
+def parse_submission(body: str, parishes: dict, subject: str = "", extracts=(), default_parish: str | None = None,
+                     ai_fields: dict | None = None):
     """Parse a submission into (event, problems).
 
-    Labelled fields in the email ('Title: …') win; text read from posters or
-    PDFs (`extracts`: objects with .text and .lines) fills what's missing; a
-    known sender's own parish is the last fallback for the parish.
+    Labelled fields in the email ('Title: …') win; then an AI reading
+    (`ai_fields`, raw strings); then simple rules over text read from posters
+    or PDFs (`extracts`: objects with .text and .lines); a known sender's own
+    parish is the last fallback for the parish.
     `problems` lists human-readable issues; empty means it looks complete.
     """
     fields, current = {}, None
@@ -230,6 +232,12 @@ def parse_submission(body: str, parishes: dict, subject: str = "", extracts=(), 
             fields["description"] += "\n" + line  # description may run over several lines
     if "description" in fields:
         fields["description"] = fields["description"].strip()
+    for k, v in (ai_fields or {}).items():
+        if k == "parish" and not match_parish(v, parishes):
+            continue  # an unrecognised parish from the AI: let the rules or the sender decide
+        if k == "title" and v.isupper():
+            v = string.capwords(v.lower())
+        fields.setdefault(k, v)
     for ex in extracts:  # posters / PDFs fill the gaps
         for k, v in extract_free_text(ex.text, ex.lines, parishes).items():
             fields.setdefault(k, v)

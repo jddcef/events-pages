@@ -4,6 +4,7 @@
 #   SMTP_HOST (+ optional SMTP_PORT, SMTP_SECURITY, MAIL_FROM)   sending previews and approvals
 #   TRUSTED_AUTHSERV_ID                     your mail host's name in Authentication-Results (sender check)
 #   OCR_SPACE_API_KEY                       reading posters and scanned PDFs
+#   OPENROUTER_API_KEY                      AI reading of free-form emails and posters (optional)
 # And Settings → Actions → General → "Allow GitHub Actions to create and approve pull requests".
 name: Ingest submissions
 
@@ -53,6 +54,7 @@ jobs:
           MAIL_FROM: ${{ secrets.MAIL_FROM }}
           TRUSTED_AUTHSERV_ID: ${{ secrets.TRUSTED_AUTHSERV_ID }}
           OCR_SPACE_API_KEY: ${{ secrets.OCR_SPACE_API_KEY }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
           SITE_URL: https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}
           GH_TOKEN: ${{ github.token }}
         run: |

@@ -39,6 +39,7 @@ jobs:
       SENT_MAILDIR: /tmp/sent
       TRUSTED_AUTHSERV_ID: mx.test
       OCR_SPACE_API_KEY: ${{ secrets.OCR_SPACE_API_KEY }}
+      OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
       SITE_URL: https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}
       E2E_RUN_ID: ${{ github.run_id }}-${{ github.run_attempt }}
       GH_TOKEN: ${{ github.token }}

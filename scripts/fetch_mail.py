@@ -31,6 +31,7 @@ import tempfile
 from email import policy
 
 sys.path.insert(0, os.path.dirname(__file__))
+import ai  # noqa: E402
 import mailer  # noqa: E402
 import ocr  # noqa: E402
 from common import (ROOT, EVENTS, dump_event, event_path, load_dioceses, load_parishes,  # noqa: E402
@@ -141,9 +142,18 @@ def handle_submission(msg, key: str, parishes: dict, dioceses: dict, report: lis
     extracts = ocr.from_attachments(msg)
     known = known_parish_of(addr, parishes)
 
-    event, problems = parse_submission(body_text(msg), parishes, subject, extracts, default_parish=known)
+    body = body_text(msg)
+    event, problems = parse_submission(body, parishes, subject, extracts, default_parish=known)
     if sum(p.startswith("Missing") for p in problems) >= 2 and msg.get_body(("html",)):
-        event, problems = parse_submission(body_text(msg, ("html",)), parishes, subject, extracts, known)
+        body = body_text(msg, ("html",))
+        event, problems = parse_submission(body, parishes, subject, extracts, known)
+    ai_note = ""
+    if ai.enabled() and (extracts or problems or not event.get("time")):
+        import datetime as dt
+        fields, ai_note = ai.extract(subject, strip_reply(body), extracts, parishes,
+                                     dt.datetime.now(dt.timezone(dt.timedelta(hours=2))).date())
+        if fields:
+            event, problems = parse_submission(body, parishes, subject, extracts, known, ai_fields=fields)
 
     if sum(p.startswith("Missing") for p in problems) >= 2:
         report.append(f"{key}: not readable as an event → issue")
@@ -180,7 +190,7 @@ def handle_submission(msg, key: str, parishes: dict, dioceses: dict, report: lis
                        "Merging here also publishes it.",
               "fix": "Something needs fixing before this can go live. Edit the file in **Files changed**, then merge."}[mode]
     checklist = "\n".join(f"- [ ] {p}" for p in problems) or "- No problems found."
-    notes = "\n".join(f"- {x.note}" for x in extracts) or "- none"
+    notes = "\n".join([f"- {x.note}" for x in extracts] + ([f"- {ai_note}"] if ai_note else [])) or "- none"
     original = body_text(msg)[:4000].replace("```", "'''")
     pr_body = (f"**{event.get('title') or '(no title)'}**: {event.get('date', '?')} {event.get('time', '')}\n\n"
                f"{status}\n\nFrom: `{addr}`, {'✅' if ok else '⚠️'} {why}"

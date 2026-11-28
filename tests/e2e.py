@@ -35,6 +35,13 @@ GH = os.environ.get("GH_BIN", "gh")
 failures: list[str] = []
 
 
+def soft(cond: bool, what: str):
+    """For results that depend on a free AI model: warn, don't fail."""
+    print(("ok   " if cond else "WARN ") + what)
+    if not cond:
+        print(f"::warning::{what}")
+
+
 def check(cond: bool, what: str):
     print(("ok   " if cond else "FAIL ") + what)
     if not cond:
@@ -148,6 +155,22 @@ def reply(to_msg, frm: str, text: str, ok=True, mid=""):
                 ok=ok, mid=mid)
 
 
+def untrust(addr: str):
+    """Take a test sender back off the parish list on main (APPROVE TRUST adds it)."""
+    import re
+    subprocess.run(["git", "fetch", "-q", "origin", "main"], cwd=ROOT, check=True)
+    subprocess.run(["git", "checkout", "-q", "-B", "main", "origin/main"], cwd=ROOT, check=True)
+    path = os.path.join(ROOT, "data", "parishes.yml")
+    text = open(path, encoding="utf-8").read()
+    new = re.sub(rf",\s*{re.escape(addr)}(?=[,\]])|{re.escape(addr)},\s*", "", text)
+    new = re.sub(rf"(?m)^\s+emails:\s*\[{re.escape(addr)}\]\n", "", new)
+    if new != text:
+        open(path, "w", encoding="utf-8").write(new)
+        subprocess.run(["git", "commit", "-q", "-am", f"Remove test sender {addr} [skip ci]"], cwd=ROOT, check=True)
+        subprocess.run(["git", "push", "-q", "origin", "main"], cwd=ROOT, check=True)
+        print(f"removed test sender {addr} from the parish list")
+
+
 # ---------------------------------------------------------------- the test
 def main() -> int:
     MARY, PAT = "office@stmarys-rondebosch.example", "secretary@stpatricks-melville.example"
@@ -165,10 +188,14 @@ def main() -> int:
              "Date: 30 December 2026\nTime: 12:00\n", ok=False, mid="forged")
     e = mail(PAT, "Event", "Title: Choir practice\nParish: St Patrick's Melville\nTime: 19:00\n", mid="nodate")
     f = mail("promo@spam.example", "Cheap printer ink!!!", "Best prices on toner.", mid="junk")
-    ka, kb, kc, kd, ke = map(key_of, (a, b, c, d, e))
+    g = mail(f"St Mary's Office <{MARY}>", "Carol service",
+             "Hi there!\n\nOur carol service is on the 13th of December at half past six in the evening, "
+             "in the church hall. Mince pies afterwards, all welcome.\n\nThanks, Mary", mid="freeform")
+    ka, kb, kc, kd, ke, kg = map(key_of, (a, b, c, d, e, g))
+    untrust(NEWS)  # in case an earlier run stopped half-way
 
     # Round 1: submissions
-    deliver(a, b, c, d, e, f)
+    deliver(a, b, c, d, e, f, g)
     ingest("round 1: submissions")
     check(pr(ka).get("state") == "OPEN", "self-publish submission opens a PR")
     check(bool(sent_to(MARY, f"Confirm your event: Christmas Market [ref:{ka}]")), "preview emailed to St Mary's")
@@ -182,6 +209,11 @@ def main() -> int:
     check(not sent_to(MARY, f"[ref:{kd}]"), "nothing is emailed to the forged address")
     check(bool(sent_to(PAT, f"We couldn't read all of your event")), "missing date: sender asked to resend")
     check("⚠️" in pr(ke).get("title", ""), "missing date: PR marked needs-fixing")
+    free = sent_to(MARY, f"[ref:{kg}]")
+    check(bool(free), "free-form email gets a preview")
+    free_text = free[0].get_content() if free else ""
+    soft("13 Dec 2026" in free_text and "18:30" in free_text,
+         "AI read the free-form email (13 Dec, 18:30): " + " / ".join(free_text.splitlines()[2:4]))
 
     # Round 2: replies
     confirm_a = sent_to(MARY, f"[ref:{ka}]")[0]
@@ -212,7 +244,8 @@ def main() -> int:
     deliver(reply(confirm_a, MARY, "CANCEL", mid="r-cancel-a"),
             reply(confirm_c, PAT, "cancel", mid="r-cancel-c"),
             reply(published_b[0] if published_b else approve_b, CT_ADMIN, "CANCEL", mid="r-cancel-b"),
-            reply(sent_to(PAT, "couldn't read")[0], PAT, "CANCEL", mid="r-cancel-e"))
+            reply(sent_to(PAT, "couldn't read")[0], PAT, "CANCEL", mid="r-cancel-e"),
+            *([reply(free[0], MARY, "CANCEL", mid="r-cancel-g")] if free else []))
     ingest("round 3: cancellations")
     check(bool(sent_to(MARY, f"Removed [ref:{ka}]")), "CANCEL after publishing removes it")
     subprocess.run(["git", "fetch", "-q", "origin", "main"], cwd=ROOT)
@@ -221,7 +254,9 @@ def main() -> int:
     check("christmas-market" not in tree and "parish-retreat-day" not in tree and "carols" not in tree,
           "cancelled events are gone from main")
     check(pr(ke).get("state") == "CLOSED", "CANCEL before publishing closes the PR")
+    check(pr(kg).get("state") in ("CLOSED", ""), "free-form test event cancelled")
 
+    untrust(NEWS)
     print(f"\n{len(failures)} failure(s)")
     return 1 if failures else 0
 
