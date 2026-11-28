@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import datetime as dt
 import re
+import string
 import unicodedata
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -54,7 +55,7 @@ def load_parishes() -> dict:
 def norm(s: str) -> str:
     """Loose form of a name for matching: 'St. Mary's, Rondebosch' -> 'st marys rondebosch'."""
     s = unicodedata.normalize("NFKD", s).encode("ascii", "ignore").decode()
-    s = s.lower().replace("saint ", "st ")
+    s = re.sub(r"\s+", " ", s.lower()).replace("saint ", "st ")
     s = re.sub(r"[^a-z0-9 ]+", "", s.replace(",", " ").replace("-", " "))
     return re.sub(r"\s+", " ", s).strip()
 
@@ -145,11 +146,78 @@ def strip_reply(text: str) -> str:
     return "\n".join(out)
 
 
-def parse_submission(body: str, parishes: dict, subject: str = ""):
-    """Parse a 'Field: value' email into (event, problems).
+_MON = r"(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\.?"
+_DAY = r"(?:(?:mon|tue|wed|thu|fri|sat|sun)[a-z]*\.?,?\s+)?"
+DATE_RE = re.compile(
+    rf"\b{_DAY}(?:\d{{1,2}}(?:st|nd|rd|th)?\s+(?:of\s+)?{_MON}(?:,?\s+\d{{4}})?"
+    rf"|{_MON}\s+\d{{1,2}}(?:st|nd|rd|th)?(?:,?\s+\d{{4}})?"
+    r"|\d{4}-\d{2}-\d{2}|\d{1,2}[/.]\d{1,2}[/.]\d{2,4})\b", re.I)
+_T = r"\d{1,2}(?:[:h.]\d{2})?\s*(?:am|pm)|\d{1,2}[:h]\d{2}"
+TIME_RE = re.compile(rf"\b({_T})(?:\s*(?:-|–|—|to|until|till)\s*({_T}))?", re.I)
+GENERIC_SUBJECTS = re.compile(r"^(event|events|submission|event submission|new event|poster|flyer|"
+                              r"see attached|attached|fwd?|for the website|please list|listing)\W*$", re.I)
 
-    `problems` is a list of human-readable strings; an empty list means the
-    submission looks complete.
+
+def find_parish_in_text(text: str, parishes: dict):
+    """A parish named anywhere in free text (e.g. a poster), or None."""
+    t, hits = norm(text), []
+    for p in parishes.values():
+        name, place = norm(p["name"]), norm(p.get("place", ""))
+        if re.search(rf"\b{re.escape(name)}\b", t):
+            hits.append((2 + (bool(place) and bool(re.search(rf"\b{re.escape(place)}\b", t))), p))
+    if not hits:
+        return None
+    hits.sort(key=lambda h: -h[0])
+    if len(hits) > 1 and hits[0][0] == hits[1][0]:
+        return None  # two parishes fit equally: don't guess
+    return hits[0][1]
+
+
+def extract_free_text(text: str, lines: list[tuple[str, float]], parishes: dict) -> dict:
+    """Best-effort fields from unlabelled text such as an OCR'd poster."""
+    found = {}
+    flat = re.sub(r"\s+", " ", text)
+    for m in DATE_RE.finditer(flat):
+        if parse_date(m.group(0)):
+            found["date"] = m.group(0)
+            break
+    no_dates = DATE_RE.sub(" ", flat)
+    m = TIME_RE.search(no_dates)
+    if m:
+        found["time"] = m.group(1)
+        if m.group(2):
+            found["end_time"] = m.group(2)
+    p = find_parish_in_text(text, parishes)
+    if p:
+        found["_parish_id"] = p["id"]
+
+    def is_title_like(s: str) -> bool:
+        if len(s) < 3 or not re.search(r"[A-Za-z]{3}", s):
+            return False
+        if DATE_RE.search(s) or TIME_RE.search(s) or re.search(r"https?://|www\.|@|\d{3}\s?\d{3}\s?\d{4}", s):
+            return False
+        return not (p and norm(p["name"]) in norm(s))
+
+    cands = [(s, h) for s, h in lines if is_title_like(s)]
+    if cands:
+        big = max(h for _, h in cands)
+        i = next(i for i, (_, h) in enumerate(cands) if h == big) if big else 0
+        title = cands[i][0]
+        if i + 1 < len(cands) and big and cands[i + 1][1] >= 0.8 * big and len(title) + len(cands[i + 1][0]) < 70:
+            title += " " + cands[i + 1][0]  # a title split over two big lines
+        if title.isupper():
+            title = string.capwords(title.lower())
+        found["title"] = title.strip(" -–:")
+    return found
+
+
+def parse_submission(body: str, parishes: dict, subject: str = "", extracts=(), default_parish: str | None = None):
+    """Parse a submission into (event, problems).
+
+    Labelled fields in the email ('Title: …') win; text read from posters or
+    PDFs (`extracts`: objects with .text and .lines) fills what's missing; a
+    known sender's own parish is the last fallback for the parish.
+    `problems` lists human-readable issues; empty means it looks complete.
     """
     fields, current = {}, None
     for line in strip_reply(body).splitlines():
@@ -162,20 +230,28 @@ def parse_submission(body: str, parishes: dict, subject: str = ""):
             fields["description"] += "\n" + line  # description may run over several lines
     if "description" in fields:
         fields["description"] = fields["description"].strip()
+    for ex in extracts:  # posters / PDFs fill the gaps
+        for k, v in extract_free_text(ex.text, ex.lines, parishes).items():
+            fields.setdefault(k, v)
     if not fields.get("title") and subject:
-        t = re.sub(r"^(re|fwd?|fw)\s*:\s*", "", subject, flags=re.I)
+        t = re.sub(r"^((re|fwd?|fw)\s*:\s*)+", "", subject, flags=re.I)
         t = re.sub(r"^(event( submission)?|new event)\s*[:\-]\s*", "", t, flags=re.I).strip()
-        if t:
+        if t and not GENERIC_SUBJECTS.match(t):
             fields["title"] = t
+    if not fields.get("parish") and not fields.get("_parish_id") and default_parish:
+        fields["_parish_id"] = default_parish
 
     problems, event = [], {}
     for k in REQUIRED:
-        if not fields.get(k):
+        if not fields.get(k) and not (k == "parish" and fields.get("_parish_id")):
             problems.append(f"Missing **{k}**")
 
     event["title"] = fields.get("title", "").strip()[:120]
 
-    if fields.get("parish"):
+    if not fields.get("parish") and fields.get("_parish_id") in parishes:
+        p = parishes[fields["_parish_id"]]
+        event["parish"], event["diocese"] = p["id"], p["diocese"]
+    elif fields.get("parish"):
         p = match_parish(fields["parish"], parishes)
         if p:
             event["parish"], event["diocese"] = p["id"], p["diocese"]
@@ -260,7 +336,7 @@ def dump_event(e: dict) -> str:
 
 
 def event_path(e: dict) -> Path:
-    return EVENTS / e["diocese"] / f"{e['date']}-{slugify(e['parish'], 30)}-{slugify(e['title'])}.yml"
+    return EVENTS / e["diocese"] / f"{e.get('date') or 'undated'}-{slugify(e['parish'], 30)}-{slugify(e['title'])}.yml"
 
 
 def load_events() -> list[dict]:

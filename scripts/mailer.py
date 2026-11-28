@@ -1,0 +1,95 @@
+"""Sending email, and checking that a received email really came from its sender.
+
+Sending (SMTP) settings, as repository secrets:
+  SMTP_HOST            no SMTP_HOST = no emails sent (pull requests only)
+  SMTP_PORT            default 465
+  SMTP_SECURITY        ssl (default) | starttls | none
+  SMTP_USER / SMTP_PASSWORD   default to IMAP_USER / IMAP_PASSWORD
+  MAIL_FROM            default IMAP_USER
+  SMTP_AUTH            0 = don't log in (local testing only)
+
+Authenticity: your mail host stamps every incoming email with an
+`Authentication-Results` header saying whether DKIM/DMARC passed. Senders can
+add fake ones, so only the header stamped by YOUR host counts:
+  TRUSTED_AUTHSERV_ID  e.g. mx.google.com (look at the first
+                       Authentication-Results header of any received email)
+Without it, no sender counts as verified and everything goes to admins.
+"""
+from __future__ import annotations
+
+import email.utils
+import os
+import re
+import smtplib
+from email.message import EmailMessage
+
+BOT_HEADER = "X-Parish-Events-Bot"
+
+
+def enabled() -> bool:
+    return bool(os.environ.get("SMTP_HOST"))
+
+
+def from_address() -> str:
+    return os.environ.get("MAIL_FROM") or os.environ.get("IMAP_USER", "events@localhost")
+
+
+def send(to: list[str], subject: str, body: str, in_reply_to: str | None = None) -> bool:
+    """Send a plain-text email. Returns False (and sends nothing) if SMTP isn't set up."""
+    to = sorted({t for t in to if t})
+    if not enabled() or not to:
+        return False
+    msg = EmailMessage()
+    msg["From"] = from_address()
+    msg["To"] = ", ".join(to)
+    msg["Subject"] = subject
+    msg["Date"] = email.utils.formatdate(localtime=True)
+    msg["Message-ID"] = email.utils.make_msgid(domain=from_address().split("@")[-1])
+    msg["Auto-Submitted"] = "auto-generated"   # tells mail servers not to auto-reply
+    msg[BOT_HEADER] = "1"
+    if in_reply_to:
+        msg["In-Reply-To"] = msg["References"] = in_reply_to
+    msg.set_content(body)
+
+    host, port = os.environ["SMTP_HOST"], int(os.environ.get("SMTP_PORT", 465))
+    security = os.environ.get("SMTP_SECURITY", "ssl")
+    cls = smtplib.SMTP_SSL if security == "ssl" else smtplib.SMTP
+    with cls(host, port, timeout=60) as s:
+        if security == "starttls":
+            s.starttls()
+        if os.environ.get("SMTP_AUTH", "1") == "1":
+            s.login(os.environ.get("SMTP_USER") or os.environ["IMAP_USER"],
+                    os.environ.get("SMTP_PASSWORD") or os.environ["IMAP_PASSWORD"])
+        s.send_message(msg)
+    return True
+
+
+def sender(msg) -> str:
+    return email.utils.parseaddr(msg.get("From", ""))[1].lower()
+
+
+def _aligned(domain: str, from_domain: str) -> bool:
+    domain, from_domain = domain.lower().lstrip("@"), from_domain.lower()
+    return domain == from_domain or from_domain.endswith("." + domain) or domain.endswith("." + from_domain)
+
+
+def verified(msg) -> tuple[bool, str]:
+    """(True, why) if the receiving mail host says this email passed DMARC or aligned DKIM."""
+    trusted = [t.strip().lower() for t in os.environ.get("TRUSTED_AUTHSERV_ID", "").split(",") if t.strip()]
+    if not trusted:
+        return False, "sender checks not configured (TRUSTED_AUTHSERV_ID)"
+    from_domain = sender(msg).rpartition("@")[2]
+    for header in msg.get_all("Authentication-Results") or []:  # topmost first = stamped last = ours
+        header = re.sub(r"\s+", " ", str(header))
+        authserv = header.split(";", 1)[0].strip().split()[0].lower() if header.strip() else ""
+        if authserv not in trusted:
+            continue
+        if re.search(r"\bdmarc=pass\b", header):
+            m = re.search(r"\bdmarc=pass\b[^;]*header\.from=([\w.-]+)", header)
+            if not m or _aligned(m.group(1), from_domain):
+                return True, "DMARC passed"
+        for m in re.finditer(r"\bdkim=pass\b[^;]*?header\.(?:d|i)=@?([\w.-]+)", header):
+            if _aligned(m.group(1), from_domain):
+                return True, "DKIM passed"
+        return False, "failed the sender check (DKIM/DMARC)"
+    return False, "no sender check result from our mail host"

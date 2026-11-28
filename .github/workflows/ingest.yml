@@ -1,17 +1,22 @@
-# Checks the submissions mailbox and opens a pull request per event email.
-# Needs repository secrets: IMAP_HOST, IMAP_USER, IMAP_PASSWORD
-# and Settings → Actions → General → "Allow GitHub Actions to create and approve pull requests".
+# Checks the submissions mailbox hourly: new events, posters, PDFs and YES / APPROVE / CANCEL replies.
+# Repository secrets:
+#   IMAP_HOST, IMAP_USER, IMAP_PASSWORD     reading mail (required)
+#   SMTP_HOST (+ optional SMTP_PORT, SMTP_SECURITY, MAIL_FROM)   sending previews and approvals
+#   TRUSTED_AUTHSERV_ID                     your mail host's name in Authentication-Results (sender check)
+#   OCR_SPACE_API_KEY                       reading posters and scanned PDFs
+# And Settings → Actions → General → "Allow GitHub Actions to create and approve pull requests".
 name: Ingest submissions
 
 on:
   schedule:
     - cron: "17 * * * *"   # hourly, off the top of the hour (scheduled runs can be late)
-  workflow_dispatch:        # "Run workflow" button for testing
+  workflow_dispatch:
 
 permissions:
   contents: write
   pull-requests: write
   issues: write
+  actions: write           # to start the site build after the bot publishes something
 
 concurrency:
   group: ingest
@@ -20,7 +25,7 @@ concurrency:
 jobs:
   ingest:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
         with:
@@ -30,20 +35,30 @@ jobs:
         with:
           python-version: "3.12"
 
-      - run: pip install pyyaml
+      - run: pip install pyyaml pillow pypdfium2
 
       - name: Configure git
         run: |
           git config user.name  "events-bot"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
-      - name: Fetch mail and open pull requests
+      - name: Process mail
         env:
           IMAP_HOST: ${{ secrets.IMAP_HOST }}
           IMAP_USER: ${{ secrets.IMAP_USER }}
           IMAP_PASSWORD: ${{ secrets.IMAP_PASSWORD }}
+          SMTP_HOST: ${{ secrets.SMTP_HOST }}
+          SMTP_PORT: ${{ secrets.SMTP_PORT }}
+          SMTP_SECURITY: ${{ secrets.SMTP_SECURITY }}
+          MAIL_FROM: ${{ secrets.MAIL_FROM }}
+          TRUSTED_AUTHSERV_ID: ${{ secrets.TRUSTED_AUTHSERV_ID }}
+          OCR_SPACE_API_KEY: ${{ secrets.OCR_SPACE_API_KEY }}
+          SITE_URL: https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}
           GH_TOKEN: ${{ github.token }}
-        run: python scripts/fetch_mail.py
+        run: |
+          # empty optional secrets arrive as "": drop them so the defaults apply
+          for v in SMTP_PORT SMTP_SECURITY MAIL_FROM; do [ -z "${!v}" ] && unset $v; done
+          python scripts/fetch_mail.py
 
       # Scheduled workflows are switched off after 60 days without repo activity.
       # A tiny monthly commit keeps them alive through quiet spells.
@@ -51,8 +66,8 @@ jobs:
         if: always()
         run: |
           f=.github/heartbeat
+          git fetch -q origin main && git checkout -q -B main origin/main
           if [ ! -f $f ] || [ $(( $(date +%s) - $(git log -1 --format=%ct -- $f 2>/dev/null || echo 0) )) -gt 2592000 ]; then
-            git checkout -q main
             date -u +%FT%TZ > $f
             git add $f && git commit -q -m "Keep scheduled workflows active [skip ci]" && git push -q origin main
           fi

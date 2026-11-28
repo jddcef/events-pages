@@ -1,50 +1,53 @@
-# Parish Events: proof of concept
+# Parish Events
 
-A static events site that runs on GitHub alone, plus one mailbox.
-
-```
-email ──► mailbox ──(hourly Action reads IMAP)──► pull request ──(approver merges)──► Action builds ──► GitHub Pages
-```
-
-- **Events** are YAML files in `events/<diocese>/`. **Parishes** (with coordinates) are listed in `data/parishes.yml`, so submitters never send coordinates.
-- **`scripts/fetch_mail.py`** reads unread emails, parses them, and opens one pull request per event. The PR lists any problems, says whether the sender is a known parish address, and includes the original email. Emails that aren't events become an issue instead.
-- **Approving** = merging the PR (works in the GitHub mobile app). **Rejecting** = closing it. Fixes can be made in the PR before merging.
-- **`scripts/build.py`** builds the site: home page with "near me" radius search, one page per diocese, a past-events archive, and one page per event with an "Add to calendar" file. Invalid event files are skipped with a warning, so a bad merge never takes the site down.
-
-## Setup (about 15 minutes)
-
-1. Create a **public** GitHub repo and push this folder to it. (Private repos need a paid plan for Pages.)
-2. **Settings → Pages → Source:** GitHub Actions.
-3. **Settings → Actions → General → Workflow permissions:** tick *Allow GitHub Actions to create and approve pull requests*.
-4. **Settings → Secrets and variables → Actions:** add `IMAP_HOST`, `IMAP_USER`, `IMAP_PASSWORD` for the submissions mailbox (IMAP over SSL, port 993).
-   - Gmail: needs 2-step verification and an *app password*. A plain mailbox from a normal mail host is often more stable.
-5. Edit `data/dioceses.yml` and `data/parishes.yml`, and delete the sample events.
-6. **Actions → End-to-end test → Run workflow** tests everything with sample emails before you have a mailbox. It opens real PRs: merge one and the site rebuilds. Once the mailbox secrets are in, **Ingest submissions** runs hourly on its own.
-
-## What parishes send
-
-Plain email to the submissions address. Field order doesn't matter; only Title, Parish and Date are required.
+A static events site for parishes, run on GitHub plus one mailbox. Parishes email their events (typed details, a poster photo or a PDF), confirm a preview by replying YES, and the site rebuilds itself.
 
 ```
-Title: Advent Carol Service
-Parish: St Joseph's, Observatory
-Date: Sun 13 December 2026        (also 13/12/2026, 2026-12-13, 13 Dec)
-Time: 18h30                       (also 18:30, 6:30pm)
-End: 20h00
-Venue: Main church
-Contact: Parish office, 021 000 0000
-Description: Nine lessons and carols by candlelight.
-Mince pies afterwards.
+email / poster / PDF ──► mailbox ──(hourly Action)──► pull request ──► YES from the parish, or APPROVE from an admin ──► site rebuilds ──► GitHub Pages
 ```
+
+## How submissions are handled
+
+| Sender | What happens |
+| --- | --- |
+| Listed parish address, passes the sender check, nothing missing | Preview emailed to the sender. **YES** publishes it. |
+| Anyone else (new address, or failed the sender check) | Preview emailed to that diocese's admins. **APPROVE** publishes, **APPROVE TRUST** also lets that sender self-publish from now on, **REJECT** turns it down. |
+| Details missing or unclear | Pull request marked needs-fixing; a verified sender is asked to resend. |
+| Not an event (spam etc.) | An issue for a human to look at. No reply is sent. |
+
+Replying **CANCEL** (submitter or admin) closes a pending event or takes a published one off the site. Every email and pull request carries a `[ref:…]` code that links the replies to the event.
+
+**Posters and PDFs:** digital PDFs are read directly. Images and scanned PDFs go to [OCR.space](https://ocr.space/ocrapi) (free tier: 25,000 a month, 1 MB per file, so photos are shrunk first). Title, date, time and parish are picked out of the text; anything typed in the email body wins. The poster is shown on the event page.
+
+**Sender check:** email "From" addresses are easy to forge, so self-publishing needs the sender to pass DKIM/DMARC, as stamped by *your* mail host in the `Authentication-Results` header. Forged mail falls back to admin approval and is never replied to.
+
+## Repository secrets
+
+| Secret | Needed for |
+| --- | --- |
+| `IMAP_HOST`, `IMAP_USER`, `IMAP_PASSWORD` | Reading the mailbox (required) |
+| `SMTP_HOST` (+ optional `SMTP_PORT` default 465, `SMTP_SECURITY` ssl/starttls, `MAIL_FROM`) | Sending previews and approval emails. Without it, approval happens in pull requests only. |
+| `TRUSTED_AUTHSERV_ID` | The sender check: your mail host's name as it appears first in `Authentication-Results`, e.g. `mx.google.com` |
+| `OCR_SPACE_API_KEY` | Reading posters and scanned PDFs |
+
+Also: Settings → Pages → Source **GitHub Actions**, and Settings → Actions → General → **Allow GitHub Actions to create and approve pull requests**.
+
+## Data
+
+- `data/dioceses.yml`: dioceses and their `admins` (email addresses).
+- `data/parishes.yml`: parishes with coordinates and the `emails` allowed to self-publish. APPROVE TRUST adds to this automatically.
+- `events/<diocese>/*.yml`: one file per event (+ `.jpg` poster). Edited by the bot; people can fix them in pull requests.
+
+## Workflows
+
+- **Ingest submissions:** hourly; reads mail, opens PRs, sends emails, merges on YES/APPROVE, then starts the build.
+- **Build and publish:** on every change to `main`, and nightly so finished events move to the archive.
+- **End-to-end test:** runs the whole flow against a throwaway mail server on the runner (real PRs, real OCR), checks 25 outcomes, and cancels everything it published. Run it from the Actions tab after any change.
 
 ## Behaviour worth knowing
 
-- An email is marked read only after its PR or issue exists, so a failed run retries the same email next time, and a re-sent email doesn't create a duplicate PR.
-- A failed run shows red in Actions, and GitHub emails the repo owner by default. That's your alert.
-- The ingest workflow makes a tiny commit once a month so GitHub doesn't switch off the scheduled workflows after 60 quiet days. If you protect the `main` branch, allow the Actions bot to push, or drop that step and watch for GitHub's warning email.
-- PRs opened by the bot don't trigger other workflows (a GitHub rule). That's why checks run inside the ingest script and appear in the PR text.
-- **Privacy:** in a public repo, the sender's email address shows up in the PR. Use a parish office address, not a personal one.
-
-## Testing locally
-
-`DRY_RUN=1` parses the mail and prints the result without changing anything. The proof of concept was tested against a local IMAP server (`pip install pymap`) with a stand-in for the `gh` command.
+- An email is marked read only after it's been dealt with, so a failed run retries it next time. Re-sent emails don't create duplicates.
+- Failed runs show red in Actions, and GitHub emails the repo owners.
+- Merges made by the bot don't trigger workflows (a GitHub rule), so the ingest job starts the build itself. The nightly build is the safety net.
+- In a public repo, sender addresses appear in pull requests. Use parish office addresses, not personal ones.
+- A monthly keep-alive commit stops GitHub pausing the scheduled workflows after 60 quiet days.

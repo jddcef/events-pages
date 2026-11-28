@@ -159,6 +159,11 @@ def main():
         body = (f'<p class="crumb"><a href="{BASE}/d/{e["diocese"]}/">{escape(x["name"])}</a></p>'
                 f"<h1>{escape(e['title'])}</h1><dl>{dl}</dl>{desc}"
                 f'<p class="actions"><a href="event.ics">Add to calendar</a> · <a href="{maps}">Map</a></p>')
+        poster = ROOT / Path(e["_file"]).parent / str(e.get("poster", ""))
+        if e.get("poster") and poster.is_file():
+            (OUT / "e" / e["id"]).mkdir(parents=True, exist_ok=True)
+            shutil.copy(poster, OUT / "e" / e["id"] / "poster.jpg")
+            body += f'<p><img class="poster" src="poster.jpg" alt="Poster for {escape(e["title"])}"></p>'
         write(OUT / "e" / e["id"] / "index.html", page(e["title"], body))
         write(OUT / "e" / e["id"] / "event.ics", ics(e, p))
 
