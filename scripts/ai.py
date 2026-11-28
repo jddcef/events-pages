@@ -7,7 +7,7 @@ rate limit, bad answer) just means the rules do all the work.
 
   OPENROUTER_API_KEY   required to use it
   AI_MODELS            comma-separated, tried in order
-                       (default: nvidia/nemotron-nano-12b-v2-vl:free, openrouter/free)
+                       (default: nvidia/nemotron-nano-12b-v2-vl:free, then openrouter/free twice)
 
 The instructions live in prompts/extract-event.md so that another version of
 this pipeline (PHP, WordPress) can use the same prompt.
@@ -23,7 +23,7 @@ import urllib.request
 from pathlib import Path
 
 URL = "https://openrouter.ai/api/v1/chat/completions"
-DEFAULT_MODELS = "nvidia/nemotron-nano-12b-v2-vl:free,openrouter/free"
+DEFAULT_MODELS = "nvidia/nemotron-nano-12b-v2-vl:free,openrouter/free,openrouter/free"  # the free router picks a different model each try
 PROMPT = Path(__file__).resolve().parent.parent / "prompts" / "extract-event.md"
 KEYS = ("title", "date", "end_date", "time", "end_time", "parish", "venue", "contact", "description")
 
@@ -47,11 +47,36 @@ def _first_json(text: str) -> dict | None:
     return None
 
 
+PLACEHOLDER = re.compile(r"YYYY|HH:MM|else null|exactly as in|short event name|one or two plain", re.I)
+
+
+def clean(obj: dict, today: dt.date) -> dict:
+    """Keep only answers that look real: no copied instructions, dates and times that parse."""
+    from common import parse_date, parse_time
+    out = {}
+    for k in KEYS:
+        v = obj.get(k)
+        if v in (None, "", "null") or PLACEHOLDER.search(str(v)):
+            continue
+        v = str(v).strip()
+        if k in ("date", "end_date"):
+            d = parse_date(v, today)
+            if not d:
+                continue
+            v = d.isoformat()
+        if k in ("time", "end_time"):
+            v = parse_time(v) or ""
+            if not v:
+                continue
+        out[k] = v
+    return out
+
+
 def extract(subject: str, body: str, extracts, parishes: dict, today: dt.date) -> tuple[dict, str]:
     """Returns (fields as raw strings, note for the PR)."""
     if os.environ.get("AI_STUB"):  # tests: canned answers, keyed by email subject
         canned = json.load(open(os.environ["AI_STUB"])).get(subject, {})
-        return {k: str(v) for k, v in canned.items() if v}, "AI: stub"
+        return clean(canned, today), "AI: stub"
     if not os.environ.get("OPENROUTER_API_KEY"):
         return {}, ""
     plist = "\n".join(f"- {p['name']}, {p.get('place', '')}" for p in parishes.values())
@@ -83,7 +108,10 @@ def extract(subject: str, body: str, extracts, parishes: dict, today: dt.date) -
             if obj is None:
                 errors.append(f"{model}: no JSON in answer")
                 continue
-            fields = {k: str(obj[k]).strip() for k in KEYS if obj.get(k) not in (None, "", "null")}
+            fields = clean(obj, today)
+            if not (fields.get("title") or fields.get("date")):
+                errors.append(f"{data.get('model', model)}: unusable answer")
+                continue
             note = f"AI: read by `{data.get('model', model)}`"
             return fields, note + (f" (after: {'; '.join(errors)})" if errors else "")
         except Exception as exc:  # try the next model
