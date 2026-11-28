@@ -1,0 +1,6 @@
+title: short event name, in normal capitalisation (not ALL CAPS)
+parish: st-marys-rondebosch
+diocese: cape-town
+venue: room or place if different from the church, e.g. Parish hall, else null
+contact: contact person, phone or email for enquiries, else null
+description: one or two plain sentences on what the event is, else null
