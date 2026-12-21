@@ -21,7 +21,8 @@ from dataclasses import dataclass, field
 OCR_URL = "https://api.ocr.space/parse/image"
 MAX_UPLOAD = 950_000          # OCR.space free tier limit is 1 MB
 POSTER_MAX_SIDE = 1600        # poster image kept for the site
-IMAGE_TYPES = {"image/jpeg", "image/png", "image/webp", "image/gif", "image/heic"}
+MAX_FILES = 3                 # posters / PDFs read per email
+IMAGE_TYPES = {"image/jpeg", "image/png", "image/webp", "image/gif", "image/heic", "image/heif"}
 
 
 @dataclass
@@ -82,15 +83,21 @@ def _ocr_space(jpeg: bytes, name: str) -> tuple[str, list[tuple[str, float]], st
     return text.strip(), lines, ""
 
 
-def from_image(data: bytes, name: str) -> Extract:
-    from PIL import Image
+def _heif():
     try:
         import pillow_heif  # iPhone photos (HEIC), if installed
         pillow_heif.register_heif_opener()
     except ImportError:
         pass
+
+
+def from_image(data: bytes, name: str) -> Extract:
+    from PIL import Image, ImageOps
+    _heif()
     try:
         img = Image.open(io.BytesIO(data))
+        ext = (img.format or "jpeg").lower().replace("jpeg", "jpg")
+        img = ImageOps.exif_transpose(img)  # phones store photos sideways plus a "turn me" note
         img.load()
     except Exception as exc:
         return Extract(note=f"`{name}`: could not open image ({exc})")
@@ -98,7 +105,6 @@ def from_image(data: bytes, name: str) -> Extract:
     upload = poster if len(poster) <= MAX_UPLOAD else _jpeg(img, 1200, MAX_UPLOAD)
     text, lines, err = _ocr_space(upload, name)
     note = f"`{name}`: " + (err or f"read {len(text)} characters by OCR")
-    ext = (img.format or "jpeg").lower().replace("jpeg", "jpg")
     return Extract(text, lines, poster, note, data, ext)
 
 
@@ -122,15 +128,52 @@ def from_pdf(data: bytes, name: str) -> Extract:
                    data, "pdf")
 
 
-def from_attachments(msg) -> list[Extract]:
-    out = []
-    for part in msg.iter_attachments():
-        ctype, name = part.get_content_type(), part.get_filename() or "attachment"
-        data = part.get_payload(decode=True) or b""
-        if not data or len(data) > 20_000_000:
+def _pictures_and_pdfs(msg):
+    """(name, bytes, 'image' | 'pdf', pasted into the text?) for every part, however deeply nested."""
+    parts = [p for p in msg.walk() if not p.is_multipart()]
+    html = b"".join(p.get_payload(decode=True) or b"" for p in parts if p.get_content_type() == "text/html")
+    for part in parts:
+        ctype, name = part.get_content_type(), part.get_filename() or ""
+        low = name.lower()
+        if ctype in IMAGE_TYPES or low.endswith((".jpg", ".jpeg", ".png", ".webp", ".gif", ".heic")):
+            kind = "image"
+        elif ctype == "application/pdf" or low.endswith(".pdf"):
+            kind = "pdf"
+        else:
             continue
-        if ctype in IMAGE_TYPES or name.lower().endswith((".jpg", ".jpeg", ".png", ".webp")):
-            out.append(from_image(data, name))
-        elif ctype == "application/pdf" or name.lower().endswith(".pdf"):
-            out.append(from_pdf(data, name))
-    return out
+        data = part.get_payload(decode=True) or b""
+        cid = str(part.get("Content-ID", "")).strip(" <>").encode()  # the text shows it with src="cid:…"
+        pasted = part.get_content_disposition() != "attachment" or bool(cid and b"cid:" + cid in html)
+        yield name or ("picture" if kind == "image" else "file.pdf"), data, kind, pasted
+
+
+def _too_small(data: bytes, pasted: bool) -> bool:
+    """Logos, icons and signature banners. Stricter for pictures pasted into the text, where signatures live."""
+    from PIL import Image
+    try:
+        w, h = Image.open(io.BytesIO(data)).size
+    except Exception:
+        return False  # let from_image report what's wrong with it
+    short, long = min(w, h), max(w, h)
+    return short < 400 or long > 3 * short if pasted else short < 200
+
+
+def from_attachments(msg) -> list[Extract]:
+    """Read the posters and PDFs in an email, most poster-like first."""
+    _heif()
+    found, notes, seen = [], [], set()
+    for name, data, kind, pasted in _pictures_and_pdfs(msg):
+        if not data or data in seen:
+            continue
+        seen.add(data)
+        if len(data) > 20_000_000:
+            notes.append(Extract(note=f"`{name}`: skipped, larger than 20 MB"))
+        elif kind == "image" and _too_small(data, pasted):
+            notes.append(Extract(note=f"`{name}`: skipped, looks like a logo or signature picture"))
+        else:
+            found.append((pasted, -len(data), name, data, kind))
+    found.sort(key=lambda f: f[:2])  # proper attachments before pasted pictures, then the biggest
+    for _, _, name, *_ in found[MAX_FILES:]:
+        notes.append(Extract(note=f"`{name}`: skipped, only the first {MAX_FILES} files are read"))
+    return [(from_image if kind == "image" else from_pdf)(data, name)
+            for _, _, name, data, kind in found[:MAX_FILES]] + notes

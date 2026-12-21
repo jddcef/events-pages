@@ -74,6 +74,8 @@ def clean(obj: dict, today: dt.date) -> dict:
 
 def extract(subject: str, body: str, extracts, parishes: dict, today: dt.date) -> tuple[dict, str]:
     """Returns (fields as raw strings, note for the PR)."""
+    from common import drop_forward_headers
+    body = drop_forward_headers(body)
     if os.environ.get("AI_STUB"):  # tests: canned answers, keyed by email subject
         canned = json.load(open(os.environ["AI_STUB"])).get(subject, {})
         return clean(canned, today), "AI: stub"

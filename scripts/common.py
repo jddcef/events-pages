@@ -119,8 +119,83 @@ def parse_date(s: str, today: dt.date | None = None) -> dt.date | None:
     return None
 
 
+_TO = r"\s*(?:-|–|—|\bto\b|\buntil\b|\btill\b)\s*"
+_AND = r"\s*(?:&|\+|\band\b)\s*"
+
+
+def parse_when(s: str) -> dict:
+    """Read a typed date that may be a range or carry a time.
+
+    '13-15 December 2026' -> date + end_date; '13 December 2026 at 18h30' -> date + time.
+    Returns ISO 'date' (and 'end_date', 'time', 'end_time'), or {} if unclear.
+    """
+    s = re.sub(r"\s+", " ", s).strip(" .,")
+    d = parse_date(s)
+    if d:
+        return {"date": d.isoformat()}
+    # A time after the date: split it off and read both halves.
+    m = re.fullmatch(rf"(.+?)(?:\s*,\s*|\s+at\s+|\s*@\s*|\s+from\s+|\s+)({_T}(?:{_TO}(?:{_T}))?)", s, re.I)
+    if m:
+        first, times = parse_when(m.group(1)), parse_times(m.group(2))
+        if first and times and "time" not in first:
+            return first | times
+    # A range. '13 & 20 December' means two separate dates, so '&' only counts for neighbouring days.
+    for sep, joined in ((_TO, True), (_AND, False)):
+        for m in re.finditer(sep, s, re.I):
+            a, b = s[:m.start()].strip(" ,"), s[m.end():].strip(" ,")
+            end = parse_date(b)
+            if not end:
+                continue
+            a = re.sub(r"^from\s+", "", a, flags=re.I)
+            a = re.sub(r"^(?:mon|tue|wed|thu|fri|sat|sun)[a-z]*,?\s+(?=\d)", "", a, flags=re.I)
+            try:
+                if re.fullmatch(r"\d{1,2}(?:st|nd|rd|th)?", a, re.I):  # '13' of '13-15 December'
+                    start = end.replace(day=int(re.match(r"\d+", a).group()))
+                elif re.search(r"\b\d{4}\b|\d[/.-]\d+[/.-]\d", a):
+                    start = parse_date(a)
+                else:  # '30 January' of '30 January - 2 February 2027': same year as the end
+                    start = parse_date(f"{a} {end.year}")
+                    if start and start > end:
+                        start = parse_date(f"{a} {end.year - 1}")
+            except ValueError:
+                continue
+            if not start or start >= end or (not joined and (end - start).days != 1):
+                continue
+            return {"date": start.isoformat(), "end_date": end.isoformat()}
+    return {}
+
+
+def parse_times(s: str) -> dict:
+    """'18h30', '18h30 - 20h00', '6-8pm', '18h30 for 19h00' -> {'time', 'end_time'}; {} if unclear."""
+    s = re.sub(r"^(?:from|at)\s+", "", s.strip(), flags=re.I).strip(" .,")
+    t = parse_time(s)
+    if t:
+        return {"time": t}
+    m = re.fullmatch(r"(.+?)\s+for\s+(.+)", s, re.I)  # arrive 18h30 for a 19h00 start
+    if m and parse_time(m.group(1)) and parse_time(m.group(2)):
+        return {"time": parse_time(m.group(1))}
+    m = re.fullmatch(rf"(.+?){_TO}(.+)", s, re.I)
+    if m:
+        a, b = m.group(1), m.group(2)
+        end, start = parse_time(b), parse_time(a)
+        ap = re.search(r"([ap])\.?\s?m\.?$", b.strip(), re.I)
+        if end and not start and ap and re.fullmatch(r"\d{1,2}([:.h]\d{2})?", a.strip()):  # '6-8pm', '11-1pm'
+            half = ap.group(1).lower()
+            start = parse_time(a + half + "m")
+            if start and start >= end:
+                start = parse_time(a + ("a" if half == "p" else "p") + "m")
+        if start and end and start != end:
+            return {"time": start, "end_time": end}
+    return {}
+
+
 def parse_time(s: str) -> str | None:
-    s = s.strip().lower().replace(" ", "").replace(".", ":")
+    s = re.sub(r"([ap])\.?\s?m\.?$", r"\1m", s.strip().lower())  # 'p.m.' -> 'pm'
+    s = s.replace(" ", "").replace(".", ":")
+    if s in ("noon", "midday", "12noon"):
+        return "12:00"
+    if re.fullmatch(r"\d{1,2}h", s):  # 18h
+        s += "00"
     m = re.fullmatch(r"(\d{1,2})(?:[:h](\d{2}))?(am|pm)?", s)  # 18:00, 18h00, 6pm, 6:30pm
     if not m:
         return None
@@ -146,13 +221,53 @@ def strip_reply(text: str) -> str:
     return "\n".join(out)
 
 
+_FWD = re.compile(r"^[\s>*_-]*(?:begin forwarded message|-*\s*forwarded message|-*\s*original message)\b.*$", re.I)
+_HDR = re.compile(r"^[\s>*]*(from|sent|date|subject|to|cc|bcc|reply-to|van|datum|onderwerp|aan)\s*\*?\s*:", re.I)
+FORWARD_LINE = "---------- forwarded ----------"
+
+
+def drop_forward_headers(text: str) -> str:
+    """Remove the 'From / Date / Subject / To' lines mail apps add above a forwarded email.
+
+    Its 'Date:' is when that email was sent, not when the event is. The
+    forwarded text itself is kept, under a plain divider line.
+    """
+    lines, out, i = text.splitlines(), [], 0
+    while i < len(lines):
+        if _FWD.match(lines[i]):
+            out.append(FORWARD_LINE)
+            i += 1
+            continue
+        m = _HDR.match(lines[i])
+        if m and m.group(1).lower() in ("from", "van"):
+            j, names = i, set()
+            while j < len(lines) and j < i + 14:  # headers may wrap or have a blank line between them
+                h = _HDR.match(lines[j])
+                if h:
+                    names.add(h.group(1).lower())
+                elif not lines[j].strip() and not any(_HDR.match(x) for x in lines[j:j + 2]):
+                    break
+                j += 1
+            if len(names) >= 3 and names & {"sent", "subject", "onderwerp"}:
+                if out[-1:] != [FORWARD_LINE]:
+                    out.append(FORWARD_LINE)
+                i = j
+                continue
+        out.append(lines[i])
+        i += 1
+    return "\n".join(out)
+
+
 _MON = r"(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\.?"
 _DAY = r"(?:(?:mon|tue|wed|thu|fri|sat|sun)[a-z]*\.?,?\s+)?"
 DATE_RE = re.compile(
     rf"\b{_DAY}(?:\d{{1,2}}(?:st|nd|rd|th)?\s+(?:of\s+)?{_MON}(?:,?\s+\d{{4}})?"
     rf"|{_MON}\s+\d{{1,2}}(?:st|nd|rd|th)?(?:,?\s+\d{{4}})?"
     r"|\d{4}-\d{2}-\d{2}|\d{1,2}[/.]\d{1,2}[/.]\d{2,4})\b", re.I)
-_T = r"\d{1,2}(?:[:h.]\d{2})?\s*(?:am|pm)|\d{1,2}[:h]\d{2}"
+RANGE_RE = re.compile(
+    rf"\b{_DAY}\d{{1,2}}(?:st|nd|rd|th)?(?:\s+{_MON}(?:,?\s+\d{{4}})?)?\s*(?:-|–|—|to|until|till|&|and)\s*"
+    rf"{_DAY}\d{{1,2}}(?:st|nd|rd|th)?\s+(?:of\s+)?{_MON}(?:,?\s+\d{{4}})?\b", re.I)
+_T = r"(?:\d{1,2}(?:[:h.]\d{2})?\s*(?:am|pm)|\d{1,2}[:h]\d{2})"
 TIME_RE = re.compile(rf"\b({_T})(?:\s*(?:-|–|—|to|until|till)\s*({_T}))?", re.I)
 GENERIC_SUBJECTS = re.compile(r"^(event|events|submission|event submission|new event|poster|flyer|"
                               r"see attached|attached|fwd?|for the website|please list|listing)\W*$", re.I)
@@ -177,11 +292,12 @@ def extract_free_text(text: str, lines: list[tuple[str, float]], parishes: dict)
     """Best-effort fields from unlabelled text such as an OCR'd poster."""
     found = {}
     flat = re.sub(r"\s+", " ", text)
-    for m in DATE_RE.finditer(flat):
-        if parse_date(m.group(0)):
-            found["date"] = m.group(0)
+    for m in [*RANGE_RE.finditer(flat), *DATE_RE.finditer(flat)]:  # '13-15 December' before '15 December'
+        w = parse_when(m.group(0))
+        if w:
+            found.update(w)
             break
-    no_dates = DATE_RE.sub(" ", flat)
+    no_dates = DATE_RE.sub(" ", RANGE_RE.sub(" ", flat))
     m = TIME_RE.search(no_dates)
     if m:
         found["time"] = m.group(1)
@@ -222,25 +338,40 @@ def parse_submission(body: str, parishes: dict, subject: str = "", extracts=(), 
     `problems` lists human-readable issues; empty means it looks complete.
     """
     fields, current = {}, None
-    for line in strip_reply(body).splitlines():
+    for line in drop_forward_headers(strip_reply(body)).splitlines():
+        if line == FORWARD_LINE:
+            current = None
+            continue
         m = re.match(r"^\s*\*{0,2}([A-Za-z ]{2,20}?)\*{0,2}\s*:\s*(.*)$", line)
         key = FIELD_ALIASES.get(m.group(1).strip().lower()) if m else None
-        if key:
+        if key and fields.get(key):
+            current = None  # already given: the first mention wins (e.g. over a forwarded copy below it)
+        elif key:
             current = key
             fields[key] = m.group(2).strip()
         elif current == "description":
             fields["description"] += "\n" + line  # description may run over several lines
     if "description" in fields:
         fields["description"] = fields["description"].strip()
+    # A typed date or time may be a range ('13-15 December', '18h30 - 20h00'): split it up.
+    for k, read in (("date", parse_when), ("time", parse_times)):
+        for k2, v in (read(fields[k]) if fields.get(k) else {}).items():
+            if k2 == k or not fields.get(k2):
+                fields[k2] = v
+    typed_date, typed_time = fields.get("date"), fields.get("time")
     for k, v in (ai_fields or {}).items():
+        if (k == "end_date" and typed_date) or (k == "end_time" and typed_time):
+            continue  # don't mix a guessed end with a typed start
         if k == "parish" and not match_parish(v, parishes):
             continue  # an unrecognised parish from the AI: let the rules or the sender decide
         if k == "title" and v.isupper():
             v = string.capwords(v.lower())
         fields.setdefault(k, v)
     for ex in extracts:  # posters / PDFs fill the gaps
+        had = {k for k in ("date", "time") if fields.get(k)}
         for k, v in extract_free_text(ex.text, ex.lines, parishes).items():
-            fields.setdefault(k, v)
+            if not (k.startswith("end_") and k[4:] in had):  # an end only counts with its own start
+                fields.setdefault(k, v)
     if not fields.get("title") and subject:
         t = re.sub(r"^((re|fwd?|fw)\s*:\s*)+", "", subject, flags=re.I)
         t = re.sub(r"^(event( submission)?|new event)\s*[:\-]\s*", "", t, flags=re.I).strip()
@@ -305,7 +436,9 @@ def validate_event(e: dict, parishes: dict, new: bool = False) -> list[str]:
             errs.append(f"{k} is required")
     if e.get("parish") and e["parish"] not in parishes:
         errs.append(f"unknown parish id '{e['parish']}'")
-    elif e.get("parish") and e.get("diocese") != parishes[e["parish"]]["diocese"]:
+    elif e.get("parish") and not e.get("diocese"):
+        errs.append("diocese is required")
+    elif e.get("parish") and e["diocese"] != parishes[e["parish"]]["diocese"]:
         errs.append("diocese does not match the parish")
     for k in ("date", "end_date"):
         if e.get(k):
@@ -314,7 +447,7 @@ def validate_event(e: dict, parishes: dict, new: bool = False) -> list[str]:
             except ValueError:
                 errs.append(f"{k} must be YYYY-MM-DD")
     for k in ("time", "end_time"):
-        if e.get(k) and not re.fullmatch(r"\d{2}:\d{2}", str(e[k])):
+        if e.get(k) and not re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", str(e[k])):
             errs.append(f"{k} must be HH:MM")
     if e.get("end_date") and e.get("date") and str(e["end_date"]) < str(e["date"]):
         errs.append("end date is before the start date")
@@ -343,21 +476,42 @@ def dump_event(e: dict) -> str:
     return yaml.dump(e, Dumper=_Dumper, sort_keys=False, allow_unicode=True, width=100)
 
 
-def event_path(e: dict) -> Path:
-    return EVENTS / e["diocese"] / f"{e.get('date') or 'undated'}-{slugify(e['parish'], 30)}-{slugify(e['title'])}.yml"
+def event_path(e: dict, key: str = "") -> Path:
+    """Where an event's file goes. `key` (from the email) keeps two events with the same name and date apart."""
+    name = f"{e.get('date') or 'undated'}-{slugify(e.get('parish') or 'unknown', 30)}-{slugify(e.get('title') or 'event')}"
+    return EVENTS / (e.get("diocese") or "_unsorted") / (name + (f"-{key[:6]}" if key else "") + ".yml")
 
 
-def load_events() -> list[dict]:
+def load_event(f: Path) -> dict:
+    """Read one event file. Raises ValueError (or a YAML error) if it isn't usable."""
+    e = load_yaml(f)
+    if not isinstance(e, dict):
+        raise ValueError("empty, or not a list of 'name: value' lines")
+    for k in ("date", "end_date"):  # YAML turns bare dates into date objects
+        if isinstance(e.get(k), dt.datetime):
+            e[k] = e[k].date()
+        if isinstance(e.get(k), dt.date):
+            e[k] = e[k].isoformat()
+    for k in ("time", "end_time"):  # an unquoted 10:00 is read by YAML as 600 minutes
+        if isinstance(e.get(k), int):
+            e[k] = f"{e[k] // 60:02d}:{e[k] % 60:02d}"
+    for k, v in list(e.items()):  # a title such as 2027 is a number to YAML
+        if v is None:
+            del e[k]
+        elif not isinstance(v, str):
+            e[k] = str(v)
+    e["_file"] = f.relative_to(ROOT).as_posix()
+    e["id"] = f.stem
+    return e
+
+
+def load_events(bad: list | None = None) -> list[dict]:
+    """All events. Files that can't be read are left out and added to `bad` as (file, reason)."""
     events = []
     for f in sorted(EVENTS.rglob("*.yml")):
-        e = load_yaml(f)
-        for k in ("date", "end_date"):  # YAML turns bare dates into date objects
-            if isinstance(e.get(k), dt.date):
-                e[k] = e[k].isoformat()
-        for k in ("time", "end_time"):  # an unquoted 10:00 is read by YAML as 600 minutes
-            if isinstance(e.get(k), int):
-                e[k] = f"{e[k] // 60:02d}:{e[k] % 60:02d}"
-        e["_file"] = f.relative_to(ROOT).as_posix()
-        e["id"] = f.stem
-        events.append(e)
+        try:
+            events.append(load_event(f))
+        except Exception as exc:  # one broken file must not stop the site
+            if bad is not None:
+                bad.append((f.relative_to(ROOT).as_posix(), " ".join(str(exc).split())[:200]))
     return events

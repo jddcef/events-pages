@@ -29,13 +29,14 @@ import subprocess
 import sys
 import tempfile
 from email import policy
+from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(__file__))
 import ai  # noqa: E402
 import mailer  # noqa: E402
 import ocr  # noqa: E402
-from common import (ROOT, EVENTS, dump_event, event_path, load_dioceses, load_parishes,  # noqa: E402
-                    parse_submission, slugify, strip_reply)
+from common import (DATE_RE, ROOT, TIME_RE, dump_event, event_path, load_dioceses, load_event,  # noqa: E402
+                    load_parishes, parse_submission, strip_reply)
 
 GH = os.environ.get("GH_BIN", "gh")
 DRY = os.environ.get("DRY_RUN") == "1"
@@ -45,6 +46,18 @@ CMD_RE = re.compile(r"^(YES|CANCEL|REJECT|APPROVE(?:\s*(?:\+|AND)?\s*TRUST)?)\b"
 LABELS = {"submission": "0e8a16", "awaiting-confirmation": "fbca04", "awaiting-approval": "1d76db",
           "needs-fixing": "d93f0b", "needs-attention": "b60205", "removal": "5319e7"}
 MARK = "<!-- events-bot:"
+
+# A reply publishes only if it says nothing but yes. These words don't change that.
+POLITE = set("yes approve approved and trust please pls thanks thank you u so very much many kindly publish post it its "
+             "it's that that's this the event is looks look good great perfect fine lovely wonderful all ok okay go "
+             "ahead confirm confirmed i we amen again sir father fr".split())
+GREETING = re.compile(r"^(hi|hello|hey|dear|good (morning|afternoon|evening|day)|morning|greetings)\b[^.?!:]{0,40}$", re.I)
+SIGN_OFF = re.compile(r"^(--|__|sent from|get outlook|(kind |warm |best |many )*(regards|wishes|thanks)|thank you|"
+                      r"yours|sincerely|blessings|god bless|in christ|peace|cheers)", re.I)
+QUOTE_START = re.compile(r"^\W*(on\b.*\d.*|op\b.*\d.*|from:.*|van:.*|sent:.*|-+ ?original message.*|"
+                         r"thanks for sending your event.*|a new event was submitted.*)$", re.I)
+CHANGES = re.compile(r"\b(but|chang\w+|wrong|incorrect|correct\w*|should|instead|however|except|mistake|error|"
+                     r"update|rather|not|actually|typo|fix|replace|remove|add|move[d]?|delete|wait|don'?t|isn'?t)\b", re.I)
 
 
 # ---------------------------------------------------------------- helpers
@@ -66,7 +79,14 @@ def body_text(msg, prefer=("plain", "html")) -> str:
     part = msg.get_body(preferencelist=prefer)
     if part is None:
         return ""
-    text = part.get_content()
+    try:
+        text = part.get_content()
+    except (LookupError, ValueError):  # unknown or wrongly labelled text encoding
+        raw = part.get_payload(decode=True) or b""
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            text = raw.decode("cp1252", "replace")
     if part.get_content_type() == "text/html":
         text = re.sub(r"(?is)<(script|style).*?</\1>", "", text)
         text = re.sub(r"(?i)<br\s*/?>|</p>|</div>|</li>", "\n", text)
@@ -74,25 +94,71 @@ def body_text(msg, prefer=("plain", "html")) -> str:
     return text.replace("\r\n", "\n")
 
 
-def command(msg) -> str | None:
+def command(msg) -> tuple[str | None, bool]:
+    """(command, clear?) from a reply. YES / APPROVE are clear only if nothing else is asked for.
+
+    'Yes please, thanks' is clear. 'Yes, but the time is wrong' is not, and must not publish.
+    """
+    lines = []
     for line in strip_reply(body_text(msg)).splitlines():
-        line = line.strip().upper()
-        if line:
-            m = CMD_RE.match(re.sub(r"[^A-Z+ ]", " ", line).strip())
-            return re.sub(r"\s+", " ", m.group(1)).replace("AND ", "").replace("+ ", "").replace("+", "") if m else None
-    return None
+        line = line.strip().strip("*_").replace("\u2019", "'")
+        if QUOTE_START.match(line):
+            break
+        if line and (lines or not GREETING.match(line)):
+            lines.append(line)
+    if not lines:
+        return None, False
+    m = CMD_RE.match(re.sub(r"[^A-Z+ ]", " ", lines[0].upper()).strip())
+    if not m:
+        return None, False
+    words = re.findall(r"[A-Z]+", m.group(1))
+    cmd = "APPROVE TRUST" if "TRUST" in words else words[0]
+    if cmd in ("CANCEL", "REJECT"):
+        return cmd, True  # anything after these is just the reason
+    if "?" in lines[0] or any(w not in POLITE for w in re.findall(r"[^\s,.;:!+&()\"-]+", lines[0].lower())):
+        return cmd, False
+    for line in lines[1:]:
+        if SIGN_OFF.match(line) and not CHANGES.search(line):
+            break  # the rest is a signature
+        if CHANGES.search(line) or "?" in line or DATE_RE.search(line) or TIME_RE.search(line):
+            return cmd, False
+    return cmd, True
 
 
 def find_pr(key: str) -> dict | None:
+    """This submission's pull request. Only ones made from a branch in this repository count:
+    anybody can open one from their own copy of a public repo and give the branch the same name."""
     out = sh(GH, "pr", "list", "--head", f"submission/{key}", "--state", "all",
-             "--json", "number,state,body,title,url")
-    prs = json.loads(out or "[]")
+             "--json", "number,state,body,title,url,headRefName,isCrossRepository")
+    prs = [p for p in json.loads(out or "[]")
+           if p.get("isCrossRepository") is False and p.get("headRefName") == f"submission/{key}"]
     return prs[0] if prs else None
 
 
-def meta_of(pr: dict) -> dict:
-    m = re.search(re.escape(MARK) + r"(\{.*?\}) -->", pr.get("body", ""))
-    return json.loads(m.group(1)) if m else {}
+def pack_meta(meta: dict) -> str:
+    """The bot's own notes, hidden at the very end of the pull request text."""
+    return f"{MARK}{json.dumps(meta).replace('<', chr(92) + 'u003c').replace('>', chr(92) + 'u003e')} -->"
+
+
+def defuse(text: str) -> str:
+    """Text from an email, made unable to pass for the bot's hidden notes."""
+    return text.replace("<!--", "<! --")
+
+
+def meta_of(pr: dict, key: str) -> dict:
+    """Read the bot's notes back. Only the marker that ends the text is ours; anything earlier came from the email."""
+    body = (pr.get("body") or "").rstrip()
+    start = body.rfind(MARK)
+    if start < 0 or not body.endswith(" -->"):
+        return {}
+    try:
+        meta = json.loads(body[start + len(MARK):-4])
+    except json.JSONDecodeError:
+        return {}
+    ok = (isinstance(meta, dict) and meta.get("key") == key
+          and re.fullmatch(r"events/[\w-]+/[\w-]+\.yml", meta.get("file") or "")
+          and re.fullmatch(r"(events/[\w-]+/[\w-]+\.\w+)?", meta.get("poster") or ""))
+    return meta if ok else {}
 
 
 def known_parish_of(addr: str, parishes: dict) -> str | None:
@@ -131,14 +197,19 @@ def on_main():
     sh("git", "checkout", "-q", "-B", "main", "origin/main")
 
 
+def tell(to: list[str], subject: str, body: str, **kw):
+    """Send an email about something already done. A mail problem is reported but doesn't undo or repeat it."""
+    try:
+        mailer.send(to, subject, body, **kw)
+    except Exception as exc:
+        print(f"::warning::couldn't email '{subject}': {str(exc)[:200]}")
+
+
 # ---------------------------------------------------------------- new submissions
-def handle_submission(msg, key: str, parishes: dict, dioceses: dict, report: list):
-    if find_pr(key):
-        report.append(f"{key}: already has a pull request, skipping")
-        return
+def read_submission(msg, parishes: dict):
+    """Work out the event from an email. Changes nothing, so it's safe to give up here."""
     addr = mailer.sender(msg)
-    ok, why = mailer.verified(msg)
-    subject = msg.get("Subject", "")
+    subject = str(msg.get("Subject", ""))
     extracts = ocr.from_attachments(msg)
     known = known_parish_of(addr, parishes)
 
@@ -154,6 +225,37 @@ def handle_submission(msg, key: str, parishes: dict, dioceses: dict, report: lis
                                      dt.datetime.now(dt.timezone(dt.timedelta(hours=2))).date())
         if fields:
             event, problems = parse_submission(body, parishes, subject, extracts, known, ai_fields=fields)
+    event["title"] = " ".join((event.get("title") or "").split())  # one line: it's used in email subjects
+    return event, problems, extracts, known, ai_note
+
+
+def unreadable(key: str, exc: Exception, report: list):
+    """An email that breaks the reader would break it every time: hand it to a person instead of retrying forever."""
+    report.append(f"{key}: could not be processed ({type(exc).__name__}) → issue")
+    if not DRY:
+        gh_file("issue", "create", "--title", f"Email could not be processed ({key})", "--label", "needs-attention",
+                body="An email in the submissions inbox couldn't be opened, so it was skipped. "
+                     f"Please look at it in the mailbox.\n\nError: `{type(exc).__name__}: {defuse(str(exc))[:300]}`\n")
+
+
+def handle_submission(msg, key: str, parishes: dict, dioceses: dict, report: list):
+    pr = find_pr(key)
+    if pr:  # an earlier run got this far but the emails failed: send them now
+        if pr["state"] == "OPEN" and meta_of(pr, key):
+            notify(pr["url"], meta_of(pr, key), event_on_branch(key, meta_of(pr, key)["file"]), parishes, dioceses)
+            report.append(f"{key}: already has a pull request, emails sent again")
+        else:
+            report.append(f"{key}: already has a pull request, skipping")
+        return
+    addr = mailer.sender(msg)
+    ok, why = mailer.verified(msg)
+    subject = " ".join(str(msg.get("Subject", "")).split())
+    try:
+        event, problems, extracts, known, ai_note = read_submission(msg, parishes)
+    except (ImportError, OSError):
+        raise  # our side (setup, network, disk), not this email: try again next run
+    except Exception as exc:
+        return unreadable(key, exc, report)
 
     if sum(p.startswith("Missing") for p in problems) >= 2:
         report.append(f"{key}: not readable as an event → issue")
@@ -173,10 +275,7 @@ def handle_submission(msg, key: str, parishes: dict, dioceses: dict, report: lis
     else:
         mode = "admin"
 
-    if event.get("diocese"):
-        path = event_path(event)
-    else:
-        path = EVENTS / "_unsorted" / f"{event.get('date', 'undated')}-{slugify(event.get('title') or 'event')}.yml"
+    path = event_path(event, key)  # always a new file: a second event never replaces an earlier one
     # Keep the poster exactly as sent (photo, PNG or PDF); the build makes display copies.
     poster_ex = next((x for x in extracts if x.original and x.poster_jpeg), None)
     poster, poster_path = None, None
@@ -188,22 +287,23 @@ def handle_submission(msg, key: str, parishes: dict, dioceses: dict, report: lis
     rel = path.relative_to(ROOT).as_posix()
     admins = dioceses.get(event.get("diocese", ""), {}).get("admins", [])
     meta = {"key": key, "sender": addr, "verified": ok, "mode": mode, "parish": event.get("parish", ""),
-            "diocese": event.get("diocese", ""), "file": rel, "msgid": msg.get("Message-ID", ""),
-            "poster": poster_path.relative_to(ROOT).as_posix() if poster_path else ""}
+            "diocese": event.get("diocese", ""), "file": rel, "msgid": "".join(str(msg.get("Message-ID", "")).split()),
+            "why": why, "known": known or "", "problems": [p[:300] for p in problems],
+            "subject": subject[:150], "poster": poster_path.relative_to(ROOT).as_posix() if poster_path else ""}
 
     status = {"self": "Waiting for the sender to reply **YES** to the preview email.",
               "admin": f"Waiting for a diocese admin to reply **APPROVE** ({', '.join(admins) or 'no admins listed for this diocese'}). "
                        "Merging here also publishes it.",
               "fix": "Something needs fixing before this can go live. Edit the file in **Files changed**, then merge."}[mode]
-    checklist = "\n".join(f"- [ ] {p}" for p in problems) or "- No problems found."
+    checklist = "\n".join(f"- [ ] {p[:300]}" for p in problems) or "- No problems found."
     notes = "\n".join([f"- {x.note}" for x in extracts] + ([f"- {ai_note}"] if ai_note else [])) or "- none"
     original = body_text(msg)[:4000].replace("```", "'''")
     pr_body = (f"**{event.get('title') or '(no title)'}**: {event.get('date', '?')} {event.get('time', '')}\n\n"
                f"{status}\n\nFrom: `{addr}`, {'✅' if ok else '⚠️'} {why}"
                f"{', listed for this parish' if known and known == event.get('parish') else ''}\n\n"
                f"### Checks\n{checklist}\n\n### Attachments\n{notes}\n\n"
-               f"<details><summary>Original email</summary>\n\n```\nSubject: {subject}\n\n{original}\n```\n</details>\n\n"
-               f"{MARK}{json.dumps(meta)} -->\n")
+               f"<details><summary>Original email</summary>\n\n```\nSubject: {subject}\n\n{original}\n```\n</details>\n\n")
+    pr_body = defuse(pr_body) + pack_meta(meta) + "\n"
     title = {"self": "", "admin": "", "fix": "⚠️ "}[mode] + f"Event: {event.get('title') or subject}"[:100]
     labels = ["submission", {"self": "awaiting-confirmation", "admin": "awaiting-approval", "fix": "needs-fixing"}[mode]]
 
@@ -211,7 +311,7 @@ def handle_submission(msg, key: str, parishes: dict, dioceses: dict, report: lis
         report.append(f"{key}: [dry-run] {mode} → {rel}\n{dump_event(event)}")
         return
     branch = f"submission/{key}"
-    sh("git", "checkout", "-q", "-B", branch, "origin/main")
+    sh("git", "checkout", "-q", "-f", "-B", branch, "origin/main")
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(dump_event(event), encoding="utf-8")
@@ -225,19 +325,49 @@ def handle_submission(msg, key: str, parishes: dict, dioceses: dict, report: lis
         url = gh_file("pr", "create", "--base", "main", "--head", branch, "--title", title,
                       *sum((["--label", lb] for lb in labels), []), body=pr_body)
     finally:
-        sh("git", "checkout", "-q", "main", check=False)
+        sh("git", "checkout", "-q", "-f", "main", check=False)
 
-    preview = describe(event, parishes)
+    # If this fails, the email stays unread and the next run comes back to send it.
+    notify(url, meta, event, parishes, dioceses)
+    report.append(f"{key}: {mode} → {url}")
+
+
+def event_on_branch(key: str, file: str) -> dict:
+    """The event as it now stands in its pull request (someone may have edited it there)."""
+    sh("git", "fetch", "-q", "origin", f"submission/{key}")
+    with tempfile.NamedTemporaryFile("w", suffix=".yml", dir=ROOT, encoding="utf-8") as f:
+        f.write(sh("git", "show", f"FETCH_HEAD:{file}") + "\n")
+        f.flush()
+        return load_event(Path(f.name))
+
+
+def already_listed(meta: dict) -> str:
+    """A note for the preview if an event with the same name, parish and date is on the site already."""
+    stem = Path(meta["file"]).stem.removesuffix("-" + meta["key"][:6])
+    twins = [f for f in (ROOT / meta["file"]).parent.glob(f"{stem}*.yml")
+             if f.name != Path(meta["file"]).name and re.fullmatch(re.escape(stem) + r"(-[0-9a-f]{6})?", f.stem)]
+    if not twins:
+        return ""
+    return ("PLEASE NOTE: an event with this name and date is already on the site. Publishing this one adds a "
+            "second listing. If this is a correction, also reply CANCEL to the email about the earlier one.\n\n")
+
+
+def notify(url: str, meta: dict, event: dict, parishes: dict, dioceses: dict):
+    """Email the preview, approval request or 'please resend' that fits this submission."""
+    key, addr, mode, ok, why = (meta.get(k, "") for k in ("key", "sender", "mode", "verified", "why"))
+    admins = dioceses.get(meta["diocese"], {}).get("admins", [])
+    known, subject, problems = meta.get("known"), meta.get("subject", ""), meta.get("problems", [])
+    preview, twin = describe(event, parishes), already_listed(meta)
     if mode == "self":
         mailer.send([addr], f"Confirm your event: {event['title']} [ref:{key}]",
-                    f"Thanks for sending your event. This is how it will appear:\n\n{preview}\n\n"
+                    f"Thanks for sending your event. This is how it will appear:\n\n{preview}\n\n{twin}"
                     "Reply YES to publish it.\n"
                     "If something is wrong, don't reply: send a new email with the corrections instead.\n"
                     "Once it's published, you can reply CANCEL at any time to remove it.\n",
                     in_reply_to=meta["msgid"])
     elif mode == "admin":
         mailer.send(admins, f"Approve event: {event['title']} [ref:{key}]",
-                    f"A new event was submitted for your diocese:\n\n{preview}\n\n"
+                    f"A new event was submitted for your diocese:\n\n{preview}\n\n{twin}"
                     f"From: {addr} ({why})\n"
                     f"{'This address is not listed for that parish.' if known != event.get('parish') else ''}\n\n"
                     "Reply APPROVE to publish it.\n"
@@ -257,7 +387,6 @@ def handle_submission(msg, key: str, parishes: dict, dioceses: dict, report: lis
                       "  Title: Advent Carol Service\n  Parish: St Joseph's, Observatory\n"
                       "  Date: 13 December 2026\n  Time: 18h30\n",
                     in_reply_to=meta["msgid"])
-    report.append(f"{key}: {mode} → {url}")
 
 
 # ---------------------------------------------------------------- replies
@@ -267,14 +396,14 @@ def publish(pr: dict, meta: dict, parishes: dict, report: list, note: str):
     eid = os.path.splitext(os.path.basename(meta["file"]))[0]
     link = f"{SITE_URL}/e/{eid}/" if SITE_URL else "the events site"
     if meta.get("verified"):
-        mailer.send([meta["sender"]], f"Published: {pr['title'].removeprefix('Event: ')} [ref:{meta['key']}]",
-                    f"Your event is now listed (it can take a few minutes to appear):\n\n  {link}\n\n"
-                    "Reply CANCEL at any time to remove it.\n")
+        tell([meta["sender"]], f"Published: {pr['title'].removeprefix('Event: ')} [ref:{meta['key']}]",
+             f"Your event is now listed (it can take a few minutes to appear):\n\n  {link}\n\n"
+             "Reply CANCEL at any time to remove it.\n")
 
 
 def remove_published(meta: dict, report: list):
     on_main()
-    files = [f for f in (meta["file"], meta.get("poster") or meta["file"][:-4] + ".jpg") if (ROOT / f).exists()]
+    files = [f for f in (meta["file"], meta.get("poster")) if f and (ROOT / f).exists()]
     if not files:
         report.append(f"{meta['key']}: CANCEL, but the event is no longer on the site")
         return False
@@ -304,7 +433,10 @@ def trust_sender(addr: str, parish_id: str, report: list):
         report.append(f"could not find parish {parish_id} to trust {addr}")
         return
     block = m.group(0)
-    if addr in block.lower():
+    if not re.fullmatch(r"[\w.+'-]+@[\w-]+(\.[\w-]+)+", addr):  # it's about to be written into a data file
+        report.append(f"not trusting {addr!r}: unusual address, add it to data/parishes.yml by hand")
+        return
+    if addr in re.findall(r"[\w.+'-]+@[\w.-]+", block.lower()):
         return
     em = re.search(r"(?m)^(\s+emails:\s*\[)(.*?)\]", block)
     if em:
@@ -318,13 +450,16 @@ def trust_sender(addr: str, parish_id: str, report: list):
     report.append(f"trusted {addr} for {parish_id}")
 
 
-def handle_reply(msg, key: str, cmd: str, parishes: dict, dioceses: dict, report: list) -> bool:
+def handle_reply(msg, key: str, cmd: str | None, clear: bool, parishes: dict, dioceses: dict, report: list) -> bool:
     """Returns True if the site needs rebuilding."""
     pr = find_pr(key)
     if not pr:
         report.append(f"reply {cmd} for unknown ref {key}: ignored")
         return False
-    meta = meta_of(pr)
+    meta = meta_of(pr, key)
+    if not meta:
+        report.append(f"reply {cmd} for {key}: its pull request has no valid bot notes, ignored")
+        return False
     addr = mailer.sender(msg)
     ok, why = mailer.verified(msg)
     admins = [a.lower() for a in dioceses.get(meta.get("diocese", ""), {}).get("admins", [])]
@@ -333,13 +468,26 @@ def handle_reply(msg, key: str, cmd: str, parishes: dict, dioceses: dict, report
         report.append(f"reply {cmd} for {key} from {addr}: ignored, {why}")
         return False
     state = pr["state"]
-    if cmd == "YES" and state == "OPEN" and ((is_submitter and meta.get("mode") == "self") or is_admin):
+    may_publish = (is_submitter and meta.get("mode") == "self") or is_admin
+    if (cmd is None or not clear) and state == "OPEN" and may_publish:
+        options = "APPROVE, APPROVE TRUST or REJECT" if is_admin and meta.get("mode") != "self" else "YES or CANCEL"
+        tell([addr], f"Not published yet: {pr['title'].removeprefix('Event: ')} [ref:{key}]",
+             "Your reply had more in it than a plain yes, so nothing has been published.\n\n"
+             f"If the event is right as it is, reply with just one of these: {options}.\n\n"
+             "If something needs changing, send a new email (not a reply) with all the details corrected, "
+             "and reply CANCEL to this one.\n")
+        report.append(f"{key}: unclear reply from {addr}, asked again")
+        return False
+    if cmd is None or not clear:
+        report.append(f"reply to {key} from {addr} with no clear command: ignored")
+        return False
+    if cmd == "YES" and state == "OPEN" and may_publish:
         publish(pr, meta, parishes, report, f"YES from {addr}")
         return True
     if cmd.startswith("APPROVE") and state == "OPEN" and is_admin:
-        publish(pr, meta, parishes, report, f"{cmd} from {addr}")
         if cmd == "APPROVE TRUST" and meta.get("parish"):
-            trust_sender(meta["sender"], meta["parish"], report)
+            trust_sender(meta["sender"], meta["parish"], report)  # first, so that a failure here is retried
+        publish(pr, meta, parishes, report, f"{cmd} from {addr}")
         return True
     if cmd == "REJECT" and state == "OPEN" and is_admin:
         sh(GH, "pr", "close", str(pr["number"]), "--delete-branch", "--comment", f"Rejected by {addr} by email.")
@@ -349,11 +497,11 @@ def handle_reply(msg, key: str, cmd: str, parishes: dict, dioceses: dict, report
         if state == "OPEN":
             sh(GH, "pr", "close", str(pr["number"]), "--delete-branch", "--comment", f"Cancelled by {addr} by email.")
             report.append(f"{key}: cancelled before publishing")
-            mailer.send([addr], f"Cancelled [ref:{key}]", "Done: the event won't be published.\n")
+            tell([addr], f"Cancelled [ref:{key}]", "Done: the event won't be published.\n")
             return False
         if state == "MERGED" and remove_published(meta, report):
-            mailer.send([addr], f"Removed [ref:{key}]", "Done: the event has been taken off the site. "
-                        "It can take a few minutes to disappear.\n")
+            tell([addr], f"Removed [ref:{key}]", "Done: the event has been taken off the site. "
+                 "It can take a few minutes to disappear.\n")
             return True
         return False
     report.append(f"reply {cmd} for {key} from {addr}: not allowed or nothing to do (state {state})")
@@ -393,11 +541,8 @@ def main() -> int:
             if addr == me or auto:
                 report.append(f"skipped automatic email from {addr}")
             elif ref:
-                cmd = command(msg)
-                if cmd:
-                    rebuild |= handle_reply(msg, ref.group(1), cmd, parishes, dioceses, report)
-                else:
-                    report.append(f"reply to {ref.group(1)} from {addr} with no command: ignored")
+                cmd, clear = command(msg)
+                rebuild |= handle_reply(msg, ref.group(1), cmd, clear, parishes, dioceses, report)
             else:
                 key = hashlib.sha1((msg.get("Message-ID") or raw.decode("latin-1")).encode()).hexdigest()[:10]
                 handle_submission(msg, key, parishes, dioceses, report)

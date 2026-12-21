@@ -11,6 +11,7 @@ email / poster / PDF ──► mailbox ──(hourly Action)──► pull reque
 | Sender | What happens |
 | --- | --- |
 | Listed parish address, passes the sender check, nothing missing | Preview emailed to the sender. **YES** publishes it. |
+| Listed parish, but the reply is more than a plain yes ("Yes, but…") | Nothing is published; the sender is asked again. |
 | Anyone else (new address, or failed the sender check) | Preview emailed to that diocese's admins. **APPROVE** publishes, **APPROVE TRUST** also lets that sender self-publish from now on, **REJECT** turns it down. |
 | Details missing or unclear | Pull request marked needs-fixing; a verified sender is asked to resend. |
 | Not an event (spam etc.) | An issue for a human to look at. No reply is sent. |
@@ -43,10 +44,15 @@ Also: Settings → Pages → Source **GitHub Actions**, and Settings → Actions
 
 - **Ingest submissions:** hourly; reads mail, opens PRs, sends emails, merges on YES/APPROVE, then starts the build.
 - **Build and publish:** on every change to `main`, and nightly so finished events move to the archive.
-- **End-to-end test:** runs the whole flow against a throwaway mail server on the runner (real PRs, real OCR), checks 28 outcomes, and cancels everything it published. Run it from the Actions tab after any change.
+- **End-to-end test:** runs the whole flow against a throwaway mail server on the runner (real PRs, real OCR), checks 31 outcomes, and cancels everything it published. Run it from the Actions tab after any change.
+- `python tests/test_unit.py` checks the reading, approval and security rules in a second, with no network. It runs by itself when the code changes.
 
 ## Behaviour worth knowing
 
+- Every submission gets its own file, so sending the same event twice makes two listings, never an overwrite. The preview says so when it happens.
+- Pictures that look like logos or signatures are ignored. Proper attachments are preferred over pictures pasted into the text.
+- An event file or parish entry with a mistake in it is skipped with a warning; the rest of the site still builds.
+- An email that can't be opened becomes an issue instead of failing every run.
 - An email is marked read only after it's been dealt with, so a failed run retries it next time. Re-sent emails don't create duplicates.
 - Failed runs show red in Actions, and GitHub emails the repo owners.
 - Merges made by the bot don't trigger workflows (a GitHub rule), so the ingest job starts the build itself. The nightly build is the safety net.

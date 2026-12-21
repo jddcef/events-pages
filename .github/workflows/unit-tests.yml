@@ -1,0 +1,24 @@
+# Quick checks of the code (no network, no mail). Separate from the site build,
+# so a failing test never stops events from being published.
+name: Unit tests
+
+on:
+  push:
+    paths: ["scripts/**", "tests/**", "prompts/**", ".github/workflows/unit-tests.yml"]
+  pull_request:
+    paths: ["scripts/**", "tests/**"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  unit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - run: pip install pyyaml pillow pypdfium2 pillow-heif
+      - run: python tests/test_unit.py

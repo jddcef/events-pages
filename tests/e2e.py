@@ -14,6 +14,7 @@ Rounds:
 """
 from __future__ import annotations
 
+import datetime as dt
 import email
 import imaplib
 import io
@@ -33,6 +34,15 @@ AUTHSERV = os.environ.get("TRUSTED_AUTHSERV_ID", "mx.test")
 SENT = os.environ.get("SENT_MAILDIR", "/tmp/sent")
 GH = os.environ.get("GH_BIN", "gh")
 failures: list[str] = []
+
+# Dates are always ahead of today, so the test doesn't go stale.
+SOON = dt.date.today() + dt.timedelta(days=45)
+SAT = SOON + dt.timedelta(days=(5 - SOON.weekday()) % 7)
+SUN, NEXT_SUN, LATER = (SAT + dt.timedelta(days=n) for n in (1, 8, 20))
+
+
+def day(d: dt.date) -> str:
+    return f"{d.day} {d:%B %Y}"
 
 
 def soft(cond: bool, what: str):
@@ -83,7 +93,7 @@ def poster_png() -> bytes:
     d.text((100, 200), "CHRISTMAS CAROLS", fill=(120, 20, 50), font=f(110))
     d.text((100, 340), "BY CANDLELIGHT", fill=(120, 20, 50), font=f(100))
     d.text((100, 700), "St Joseph's Church, Observatory", fill=(30, 30, 30), font=f(56))
-    d.text((100, 820), "Sunday 20 December 2026", fill=(30, 30, 30), font=f(56))
+    d.text((100, 820), f"Sunday {day(SUN)}", fill=(30, 30, 30), font=f(56))
     d.text((100, 920), "19h00 - 20h30", fill=(30, 30, 30), font=f(56))
     d.text((100, 1300), "All welcome", fill=(80, 80, 80), font=f(44))
     buf = io.BytesIO()
@@ -176,20 +186,20 @@ def main() -> int:
     MARY, PAT = "office@stmarys-rondebosch.example", "secretary@stpatricks-melville.example"
     NEWS, CT_ADMIN = "newsletter@stjosephs-obs.example", "admin@capetown-diocese.example"
     a = mail(f"St Mary's Office <{MARY}>", "Event submission",
-             "Title: Christmas Market\nParish: St Mary's, Rondebosch\nDate: Sat 12 December 2026\n"
-             "Time: 10h00\nEnd: 14h00\nVenue: Parish hall\nDescription: Crafts, food stalls and carols.\n", mid="self")
+             f"Title: Christmas Market\nParish: St Mary's, Rondebosch\nDate: Sat {day(SAT)}\n"
+             "Time: 10h00 - 14h00\nVenue: Parish hall\nDescription: Crafts, food stalls and carols.\n", mid="self")
     b = mail(f"St Joseph's Newsletter <{NEWS}>", "Poster for the website", "Hi, please list the attached. Thanks!",
              mid="poster", attach=[("carols-poster.png", "image/png", poster_png())])
     c = mail(PAT, "Retreat flyer", "See attached flyer.", mid="pdf",
              attach=[("retreat.pdf", "application/pdf", text_pdf(
                  [(30, "Parish Retreat Day"), (18, "St Patrick's, Melville"),
-                  (18, "Sunday 14 March 2027, 8.30am to 3pm"), (14, "Bring a packed lunch.")]))])
+                  (18, f"Sunday {day(NEXT_SUN)}, 8.30am to 3pm"), (14, "Bring a packed lunch.")]))])
     d = mail(f"St Mary's Office <{MARY}>", "Event", "Title: Free iPhone giveaway\nParish: St Mary's Rondebosch\n"
-             "Date: 30 December 2026\nTime: 12:00\n", ok=False, mid="forged")
+             f"Date: {day(LATER)}\nTime: 12:00\n", ok=False, mid="forged")
     e = mail(PAT, "Event", "Title: Choir practice\nParish: St Patrick's Melville\nTime: 19:00\n", mid="nodate")
     f = mail("promo@spam.example", "Cheap printer ink!!!", "Best prices on toner.", mid="junk")
     g = mail(f"St Mary's Office <{MARY}>", "Carol service",
-             "Hi there!\n\nOur carol service is on the 13th of December at half past six in the evening, "
+             f"Hi there!\n\nOur carol service is on Sunday the {NEXT_SUN.day}th of {NEXT_SUN:%B} at half past six in the evening, "
              "in the church hall. Mince pies afterwards, all welcome.\n\nThanks, Mary", mid="freeform")
     ka, kb, kc, kd, ke, kg = map(key_of, (a, b, c, d, e, g))
     untrust(NEWS)  # in case an earlier run stopped half-way
@@ -212,14 +222,19 @@ def main() -> int:
     free = sent_to(MARY, f"[ref:{kg}]")
     check(bool(free), "free-form email gets a preview")
     free_text = free[0].get_content() if free else ""
-    soft("13 Dec 2026" in free_text and "18:30" in free_text,
-         "AI read the free-form email (13 Dec, 18:30): " + " / ".join(free_text.splitlines()[2:4]))
+    soft(f"{NEXT_SUN.day} {NEXT_SUN:%b %Y}" in free_text and "18:30" in free_text,
+         "AI read the free-form email (18:30): " + " / ".join(free_text.splitlines()[2:4]))
 
     # Round 2: replies
     confirm_a = sent_to(MARY, f"[ref:{ka}]")[0]
     confirm_c = sent_to(PAT, f"Confirm your event: Parish Retreat Day")[0]
     approve_b = sent_to(CT_ADMIN, f"[ref:{kb}]")[0]
     approve_d = sent_to(CT_ADMIN, f"[ref:{kd}]")[0]
+    deliver(reply(confirm_a, MARY, "Yes, but the time is wrong, it starts at 11h00", mid="r-but-a"),
+            reply(confirm_a, "promo@spam.example", "YES", mid="r-stranger-a"))
+    ingest("round 2a: unclear and stranger replies")
+    check(pr(ka).get("state") == "OPEN", "'Yes, but…' and a stranger's YES publish nothing")
+    check(bool(sent_to(MARY, f"Not published yet: Christmas Market [ref:{ka}]")), "sender told it isn't published yet")
     deliver(reply(confirm_a, MARY, "Yes please!", mid="r-yes-a"),
             reply(confirm_c, PAT, "YES", ok=False, mid="r-forged-yes-c"),
             reply(approve_b, CT_ADMIN, "APPROVE TRUST", mid="r-approve-b"),

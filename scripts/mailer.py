@@ -65,7 +65,7 @@ def send(to: list[str], subject: str, body: str, in_reply_to: str | None = None)
 
 
 def sender(msg) -> str:
-    return email.utils.parseaddr(msg.get("From", ""))[1].lower()
+    return email.utils.parseaddr(str(msg.get("From", "")))[1].lower()
 
 
 def _aligned(domain: str, from_domain: str) -> bool:
@@ -73,23 +73,73 @@ def _aligned(domain: str, from_domain: str) -> bool:
     return domain == from_domain or from_domain.endswith("." + domain) or domain.endswith("." + from_domain)
 
 
+def _split_results(header: str) -> list[str] | None:
+    """Split an Authentication-Results header at its real semicolons, without comments or quoted text.
+
+    Parts of this header (such as the envelope sender) are chosen by whoever
+    sent the email, and may be written to look like a passing result. A
+    semicolon inside a comment or quotes, a quote inside a comment, or
+    anything left unclosed is suspicious: returns None (= don't trust it).
+    """
+    out, depth, quoted, skip = [""], 0, False, False
+    for c in header:
+        if skip:
+            skip = False
+        elif c == "\\" and (depth or quoted):
+            skip = True
+        elif quoted:
+            if c == ";":
+                return None
+            quoted = c != '"'
+        elif depth:
+            if c in ';"':
+                return None
+            depth += {"(": 1, ")": -1}.get(c, 0)
+        elif c == '"':
+            quoted = True
+            out[-1] += "_"  # keep a stand-in, so quoted text can never join up with its neighbours
+        elif c == "(":
+            depth = 1
+            out[-1] += " "
+        elif c == ")":
+            return None
+        elif c == ";":
+            out.append("")
+        else:
+            out[-1] += c
+    return None if quoted or depth else [re.sub(r"\s+", " ", p).strip() for p in out]
+
+
 def verified(msg) -> tuple[bool, str]:
     """(True, why) if the receiving mail host says this email passed DMARC or aligned DKIM."""
     trusted = [t.strip().lower() for t in os.environ.get("TRUSTED_AUTHSERV_ID", "").split(",") if t.strip()]
     if not trusted:
         return False, "sender checks not configured (TRUSTED_AUTHSERV_ID)"
+    froms = msg.get_all("From") or []
+    if len(froms) != 1 or len(email.utils.getaddresses([str(froms[0])])) != 1:
+        return False, "failed the sender check (needs exactly one From address)"
     from_domain = sender(msg).rpartition("@")[2]
+    if not from_domain:
+        return False, "failed the sender check (no From address)"
     for header in msg.get_all("Authentication-Results") or []:  # topmost first = stamped last = ours
-        header = re.sub(r"\s+", " ", str(header))
-        authserv = header.split(";", 1)[0].strip().split()[0].lower() if header.strip() else ""
-        if authserv not in trusted:
+        header = re.sub(r"\s+", " ", str(header)).strip()
+        if (re.split(r"[\s;(]", header, maxsplit=1)[0]).lower() not in trusted:
             continue
-        if re.search(r"\bdmarc=pass\b", header):
-            m = re.search(r"\bdmarc=pass\b[^;]*header\.from=([\w.-]+)", header)
-            if not m or _aligned(m.group(1), from_domain):
+        parts = _split_results(header)
+        if parts is None:
+            return False, "failed the sender check (unclear Authentication-Results)"
+        # Only a result at the START of its own section counts, e.g. "dmarc=pass header.from=x".
+        dmarc = [p for p in parts[1:] if re.match(r"dmarc\s?=", p, re.I)]
+        if dmarc:
+            m = re.fullmatch(r"dmarc\s?=\s?pass\b.*?\sheader\.from=([\w.-]+)(?:\s.*)?", dmarc[0], re.I)
+            if len(dmarc) == 1 and m and _aligned(m.group(1), from_domain):
                 return True, "DMARC passed"
-        for m in re.finditer(r"\bdkim=pass\b[^;]*?header\.(?:d|i)=@?([\w.-]+)", header):
-            if _aligned(m.group(1), from_domain):
-                return True, "DKIM passed"
+            if len(dmarc) > 1 or re.match(r"dmarc\s?=\s?fail\b", dmarc[0], re.I):
+                return False, "failed the sender check (DMARC)"
+        for p in parts[1:]:
+            if re.match(r"dkim\s?=\s?pass\b", p, re.I):
+                for m in re.finditer(r"\sheader\.(?:d=|i=[^\s@]*@)([\w.-]+)(?=\s|$)", p, re.I):
+                    if _aligned(m.group(1), from_domain):
+                        return True, "DKIM passed"
         return False, "failed the sender check (DKIM/DMARC)"
     return False, "no sender check result from our mail host"

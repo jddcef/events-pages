@@ -187,15 +187,28 @@ def initials(name: str) -> str:
     return "".join(w[0] for w in words[:2]).upper() if len(words) > 1 else name[:3]
 
 
+def has_place(p: dict) -> bool:
+    return all(isinstance(p.get(k), (int, float)) for k in ("lat", "lng"))
+
+
 # ---------------------------------------------------------------- build
 def main():
     dioceses, parishes = load_dioceses(), load_parishes()
     today = dt.datetime.now(TZ).date()
     tiso = today.isoformat()
 
-    events, skipped = [], 0
-    for e in load_events():
+    bad: list = []
+    events, loaded = [], load_events(bad)
+    for file, why in bad:
+        print(f"::warning file={file}::skipped: {why}")
+    for p in parishes.values():
+        if not has_place(p):
+            print(f"::warning file=data/parishes.yml::{p['id']} has no usable lat/lng: listed, but not in the near-me search")
+    skipped = len(bad)
+    for e in loaded:
         errs = validate_event(e, parishes)
+        if not errs and e["diocese"] not in dioceses:
+            errs = [f"unknown diocese id '{e['diocese']}'"]
         if errs:
             skipped += 1
             print(f"::warning file={e['_file']}::skipped: {'; '.join(errs)}")
@@ -269,7 +282,8 @@ def main():
                 ("Where", e.get("venue")), ("Contact", e.get("contact"))]
         dl = "".join(f"<dt>{k}</dt><dd>{escape(v)}</dd>" for k, v in rows if v)
         desc = "".join(f"<p>{escape(para)}</p>" for para in e.get("description", "").split("\n\n") if para.strip())
-        maps = f"https://www.google.com/maps/search/?api=1&query={p['lat']},{p['lng']}"
+        spot = f"{p['lat']},{p['lng']}" if has_place(p) else quote(f"{p['name']} Catholic Church {p.get('place', '')}")
+        maps = f"https://www.google.com/maps/search/?api=1&amp;query={spot}"
         share_text = f"{e['title']}, {when(e)}, {p['name']} {p.get('place', '')}" + (f" {url}" if url else "")
         body = (f'<article class="event">{hero}<div class="details">'
                 f'<p class="crumb"><a href="{BASE}/d/{e["diocese"]}/">{escape(x["name"])}</a></p>'
@@ -287,6 +301,8 @@ def main():
     data = []
     for e in upcoming:
         p = parishes[e["parish"]]
+        if not has_place(p):
+            continue
         sname, bg, fg = colour(e["date"], e.get("time"))
         data.append({"id": e["id"], "t": e["title"], "d": e["date"], "tm": e.get("time", ""),
                      "p": f"{p['name']}, {p.get('place', '')}", "lat": p["lat"], "lng": p["lng"],
