@@ -154,7 +154,7 @@ def sent_to(addr: str, contains: str):
 
 def pr(key: str) -> dict:
     out = subprocess.run([GH, "pr", "list", "--head", f"submission/{key}", "--state", "all",
-                          "--json", "number,state,title"], cwd=ROOT, text=True, capture_output=True).stdout
+                          "--json", "number,state,title,body"], cwd=ROOT, text=True, capture_output=True).stdout
     prs = json.loads(out or "[]")
     return prs[0] if prs else {}
 
@@ -163,6 +163,19 @@ def reply(to_msg, frm: str, text: str, ok=True, mid=""):
     """Reply to an email the bot sent, as a mail app would."""
     return mail(frm, "Re: " + to_msg["Subject"], f"{text}\n\nOn Sunday, Events wrote:\n> {to_msg['Subject']}",
                 ok=ok, mid=mid)
+
+
+def tidy(keys: list[str]):
+    """Close whatever this run left open on GitHub, also when it stopped half-way."""
+    for key in keys:
+        p = pr(key)
+        if p.get("state") == "OPEN":
+            subprocess.run([GH, "pr", "close", str(p["number"]), "--delete-branch"], cwd=ROOT)
+    out = subprocess.run([GH, "issue", "list", "--label", "needs-attention", "--state", "open", "--limit", "200",
+                          "--json", "number,title"], cwd=ROOT, text=True, capture_output=True).stdout
+    for issue in json.loads(out or "[]"):
+        if any(f"({key})" in issue["title"] for key in keys):
+            subprocess.run([GH, "issue", "close", str(issue["number"])], cwd=ROOT)
 
 
 def untrust(addr: str):
@@ -182,9 +195,11 @@ def untrust(addr: str):
 
 
 # ---------------------------------------------------------------- the test
+MARY, PAT = "office@stmarys-rondebosch.example", "secretary@stpatricks-melville.example"
+NEWS, CT_ADMIN = "newsletter@stjosephs-obs.example", "admin@capetown-diocese.example"
+
+
 def main() -> int:
-    MARY, PAT = "office@stmarys-rondebosch.example", "secretary@stpatricks-melville.example"
-    NEWS, CT_ADMIN = "newsletter@stjosephs-obs.example", "admin@capetown-diocese.example"
     a = mail(f"St Mary's Office <{MARY}>", "Event submission",
              f"Title: Christmas Market\nParish: St Mary's, Rondebosch\nDate: Sat {day(SAT)}\n"
              "Time: 10h00 - 14h00\nVenue: Parish hall\nDescription: Crafts, food stalls and carols.\n", mid="self")
@@ -201,6 +216,15 @@ def main() -> int:
     g = mail(f"St Mary's Office <{MARY}>", "Carol service",
              f"Hi there!\n\nOur carol service is on Sunday the {NEXT_SUN.day}th of {NEXT_SUN:%B} at half past six in the evening, "
              "in the church hall. Mince pies afterwards, all welcome.\n\nThanks, Mary", mid="freeform")
+    try:
+        flow(a, b, c, d, e, f, g)
+    finally:
+        tidy([key_of(m) for m in (a, b, c, d, e, f, g)])
+    print(f"\n{len(failures)} failure(s)")
+    return 1 if failures else 0
+
+
+def flow(a, b, c, d, e, f, g):
     ka, kb, kc, kd, ke, kg = map(key_of, (a, b, c, d, e, g))
     untrust(NEWS)  # in case an earlier run stopped half-way
 
@@ -217,6 +241,9 @@ def main() -> int:
     check(bool(sent_to(PAT, f"Confirm your event: Parish Retreat Day [ref:{kc}]")), "PDF read, preview emailed to St Patrick's")
     check(bool(sent_to(CT_ADMIN, f"[ref:{kd}]")), "forged St Mary's email goes to the admin, not self-publish")
     check(not sent_to(MARY, f"[ref:{kd}]"), "nothing is emailed to the forged address")
+    shown = pr(ka).get("body", "") + pb.get("body", "") + pr(kd).get("body", "")
+    check(bool(shown) and not any(x in shown for x in (MARY, NEWS, "please list the attached")),
+          "pull requests don't show who sent the email or what it said")
     check(bool(sent_to(PAT, f"We couldn't read all of your event")), "missing date: sender asked to resend")
     check("⚠️" in pr(ke).get("title", ""), "missing date: PR marked needs-fixing")
     free = sent_to(MARY, f"[ref:{kg}]")
@@ -272,8 +299,6 @@ def main() -> int:
     check(pr(kg).get("state") in ("CLOSED", ""), "free-form test event cancelled")
 
     untrust(NEWS)
-    print(f"\n{len(failures)} failure(s)")
-    return 1 if failures else 0
 
 
 if __name__ == "__main__":

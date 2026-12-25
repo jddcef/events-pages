@@ -35,6 +35,7 @@ jobs:
         env:
           BASE_PATH: ${{ steps.pages.outputs.base_path }}
           SITE_NAME: Parish Events
+          SUBMIT_EMAIL: ${{ vars.SUBMIT_EMAIL }}   # shown on the site as the address for new events
           SITE_URL: https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}
         run: python scripts/build.py
       - uses: actions/upload-pages-artifact@v5

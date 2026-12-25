@@ -35,6 +35,7 @@ OUT = ROOT / "_site"
 SITE_NAME = os.environ.get("SITE_NAME", "Parish Events")
 BASE = os.environ.get("BASE_PATH", "").rstrip("/")   # e.g. "/events-pages" on a github.io project URL
 SITE_URL = os.environ.get("SITE_URL", "").rstrip("/")
+SUBMIT_EMAIL = os.environ.get("SUBMIT_EMAIL", "").strip()   # where parishes send events; shown on every page
 FONTS = ("https://fonts.googleapis.com/css2?family=Alegreya:wght@500;700;800"
          "&family=Alegreya+Sans:wght@400;500;700&display=swap")
 
@@ -75,6 +76,13 @@ def poster_images(e: dict, outdir: Path) -> bool:
 
 
 # ---------------------------------------------------------------- pieces
+def inbox() -> str:
+    """'events@example.org' as a link, or plain words until the address is set."""
+    if not SUBMIT_EMAIL:
+        return "the events inbox"
+    return f'<a href="mailto:{escape(quote(SUBMIT_EMAIL, safe="@+"))}">{escape(SUBMIT_EMAIL)}</a>'
+
+
 def page(title: str, body: str, *, description: str = "", image: str = "", body_class: str = "") -> str:
     full = SITE_NAME if title == SITE_NAME else f"{title} | {SITE_NAME}"
     og = ""
@@ -93,7 +101,7 @@ def page(title: str, body: str, *, description: str = "", image: str = "", body_
 </head><body class="{body_class}">
 <header class="top"><a class="brand" href="{BASE}/">{escape(SITE_NAME)}</a></header>
 <main>{body}</main>
-<footer class="foot">To list an event, email the details or a poster to the events inbox.<br>
+<footer class="foot">To list an event, email the details or a poster to {inbox()}.<br>
 Updated {dt.datetime.now(TZ):%d %B %Y, %H:%M}</footer>
 </body></html>"""
 
@@ -143,7 +151,7 @@ def card(e: dict, parishes: dict, has_poster: bool, eager: bool = False) -> str:
 
 def grid(events: list[dict], parishes: dict, posters: set, months=True) -> str:
     if not events:
-        return '<p class="empty">Nothing listed yet. Parishes can email their events and posters to the events inbox.</p>'
+        return f'<p class="empty">Nothing listed yet. Parishes can email their events and posters to {inbox()}.</p>'
     out, n = [], 0
     for month, in_month in groupby(events, key=lambda e: e["date"][:7]):
         if months:
