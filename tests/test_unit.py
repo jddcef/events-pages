@@ -86,6 +86,21 @@ class SenderCheck(unittest.TestCase):
                                  "office@parish.example, evil@evil.example"))
 
 
+class Box:
+    """Stands in for the mailbox: remembers who sent each submission."""
+
+    def __init__(self):
+        self.senders = {}
+
+    def add(self, msg) -> str:
+        mark = f"mark{len(self.senders)}"
+        self.senders[mark] = mailer.sender(msg)
+        return mark
+
+    def sender(self, meta) -> str:
+        return self.senders.get(meta.get("mail"), "")
+
+
 class Flow(unittest.TestCase):
     """handle_submission / handle_reply with git and GitHub replaced by a recorder."""
 
@@ -112,7 +127,7 @@ class Flow(unittest.TestCase):
                 self.prs.append({"number": 7, "state": "OPEN", "title": args[args.index("--title") + 1], "body": body,
                                  "url": "u/7", "headRefName": args[args.index("--head") + 1], "isCrossRepository": False})
             return "u/7"
-        self.mail_down = False
+        self.mail_down, self.box = False, Box()
 
         def send(to, subject, body, **kw):
             if self.mail_down:
@@ -126,13 +141,13 @@ class Flow(unittest.TestCase):
 
     def submit(self, msg, key=KEY):
         report = []
-        fm.handle_submission(msg, key, PARISHES, DIOCESES, report)
+        fm.handle_submission(msg, key, self.box.add(msg), PARISHES, DIOCESES, report)
         return report
 
     def reply(self, frm, text, key=KEY):
         msg, report = mail(frm, f"Re: x [ref:{key}]", text), []
         cmd, clear = fm.command(msg)
-        rebuilt = fm.handle_reply(msg, key, cmd, clear, PARISHES, DIOCESES, report)
+        rebuilt = fm.handle_reply(msg, key, cmd, clear, PARISHES, DIOCESES, report, self.box)
         return rebuilt, report
 
     def ran(self, *words):
@@ -143,6 +158,36 @@ class Flow(unittest.TestCase):
         self.assertIn("Confirm your event: Fete", self.sent[0][1])
         self.assertTrue(self.reply("office@parish.example", "Yes please, thanks!\n\nKind regards\nMary\n08:00-13:00")[0])
         self.assertTrue(self.ran("pr", "merge"))
+
+    def test_nothing_private_is_written_to_github(self):
+        private = ("office@parish.example", "someone@home.example", "Mary Secret", "please keep this quiet", "sick-list")
+        body = f"{EVENT}Description: Cake\n\nHello\n-- \nplease keep this quiet, Mary Secret, someone@home.example\n"
+        for frm, text in (("office@parish.example", body), ("someone@home.example", body),
+                          ("someone@home.example", "please keep this quiet, Mary Secret"),
+                          ("someone@home.example", EVENT.replace("Date: ", "Date: someone@home.example "))):
+            m = mail(f"Mary Secret <{frm}>", "Mary Secret", text)
+            m.add_attachment(b"broken", maintype="image", subtype="png", filename="sick-list.png")
+            self.submit(reparse(m), f"{len(self.box.senders):010d}")
+        self.assertEqual((len(self.prs), len(self.issues)), (3, 1))
+        with mock.patch.object(fm, "read_submission", side_effect=KeyError("Mary Secret")):
+            self.submit(mail("someone@home.example", "x", "y"), "f" * 10)
+        written = "\n".join([*(p["title"] + p["body"] for p in self.prs), *self.issues, *(" ".join(c) for c in self.calls)])
+        for words in private:
+            self.assertNotIn(words, written)
+
+    def test_replies_do_not_name_anyone_on_github(self):
+        self.submit(mail("new@parish.example", "x", EVENT))
+        _, report = self.reply("admin@diocese.example", "REJECT")
+        self.assertTrue(self.ran("pr", "close"))
+        self.assertNotIn("@", " ".join([*report, *(" ".join(c) for c in self.calls)]))
+
+    def test_original_email_gone(self):
+        self.submit(mail("office@parish.example", "x", EVENT))
+        self.box.senders.clear()
+        self.assertFalse(self.reply("office@parish.example", "YES")[0])
+        self.assertFalse(self.ran("pr", "merge"))
+        self.assertTrue(self.reply("admin@diocese.example", "APPROVE TRUST")[0])
+        self.assertIn("sender not trusted", self.sent[-1][1])
 
     def test_fake_notes_in_email(self):
         evil = "evil@evil.example"
@@ -229,6 +274,50 @@ class Flow(unittest.TestCase):
         with mock.patch.object(fm, "read_submission", side_effect=KeyError("boom")):
             self.submit(mail("a@b.example", "x", "y"))
         self.assertEqual(len(self.issues), 1)
+
+
+class FakeImap:
+    """Just enough IMAP for Originals. `uid_last` puts the UID after the text, as some servers do."""
+
+    def __init__(self, raws, uid_last=False):
+        self.raws, self.uid_last = raws, uid_last
+
+    def uid(self, what, which, query):
+        if what == "search":
+            return "OK", [b" ".join(str(u).encode() for u in self.raws)]
+        out = []
+        for u in map(int, which.split(",")):
+            raw = self.raws[u]
+            if "HEADER.FIELDS" in query:
+                raw = b"".join(x + b"\r\n" for x in raw.split(b"\r\n") if x.lower().startswith(b"message-id")) + b"\r\n"
+            tag = f"UID {u}".encode()
+            out += [(b"1 (BODY[] {9}", raw), b" " + tag + b")"] if self.uid_last else [(b"1 (" + tag + b" BODY[] {9}", raw), b")"]
+        return "OK", out
+
+
+class FindingTheSender(unittest.TestCase):
+    def test_lookup(self):
+        first = b"From: A <a@b.example>\r\nMessage-ID: <1@b>\r\n\r\nhi"
+        copycat = first.replace(b"a@b", b"evil@evil")
+        no_id = b"From: c@d.example\r\n\r\nhi"
+        for last in (False, True):
+            box = fm.Originals(FakeImap({9: copycat, 3: first, 5: no_id}, last))
+            for raw, want in ((first, "a@b.example"), (no_id, "c@d.example"), (b"Message-ID: <2@b>\r\n\r\n", "")):
+                ident = fm.mail_id(email.message_from_bytes(raw, policy=policy.default), raw)
+                self.assertEqual(box.sender({"mail": fm.fingerprint(ident)}), want)
+            self.assertEqual(box.sender({}), "")
+
+
+class Settings(unittest.TestCase):
+    def run_with(self, **env):
+        with mock.patch.dict(os.environ, {"IMAP_HOST": "", "IMAP_USER": "", "IMAP_PASSWORD": ""} | env):
+            return fm.main()
+
+    def test_no_mailbox_yet_is_not_a_failure(self):
+        self.assertEqual(self.run_with(), 0)
+
+    def test_half_a_mailbox_is(self):
+        self.assertEqual(self.run_with(IMAP_HOST="mail.example"), 1)
 
 
 class Reading(unittest.TestCase):
@@ -343,6 +432,11 @@ class Build(unittest.TestCase):
             self.assertEqual(built, {"good", "number", "noplace"})
             self.assertEqual({e["id"] for e in json.loads((root / "_site/events.json").read_text())}, {"good", "number"})
             self.assertIn("6 skipped", r.stdout)
+            self.assertIn("to the events inbox.", (root / "_site/index.html").read_text())
+            subprocess.run([sys.executable, "scripts/build.py"], cwd=root, capture_output=True, check=True,
+                           env=os.environ | {"SUBMIT_EMAIL": "events@parish.example"})
+            self.assertIn('<a href="mailto:events@parish.example">events@parish.example</a>',
+                          (root / "_site/index.html").read_text())
 
 
 if __name__ == "__main__":

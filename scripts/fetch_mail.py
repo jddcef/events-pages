@@ -14,6 +14,11 @@ Replies (matched by the [ref:…] code in the subject, sender check required):
   REJECT          from a diocese admin    → close it
   CANCEL          submitter or admin      → close it, or take it off the site if published
 
+This repository may be public, so nothing written to it (pull requests, issues,
+comments) or to the run log says who sent an email or quotes it. A submission's pull
+request holds the event details read from it, plus a fingerprint used to find the
+email again in the mailbox when somebody replies.
+
 Every email is marked read only once it has been dealt with, so a failed run
 retries next time. Settings are environment variables (repository secrets):
 see README.md, mailer.py and ocr.py.
@@ -41,6 +46,7 @@ from common import (DATE_RE, ROOT, TIME_RE, dump_event, event_path, load_diocese
 GH = os.environ.get("GH_BIN", "gh")
 DRY = os.environ.get("DRY_RUN") == "1"
 SITE_URL = os.environ.get("SITE_URL", "").rstrip("/")
+ADDRESS_RE = re.compile(r"[^\s@<>()\[\]{}'\"`,;:]+@[^\s@<>()\[\]{}'\"`,;:]+")
 REF_RE = re.compile(r"\[ref:([0-9a-f]{10})\]")
 CMD_RE = re.compile(r"^(YES|CANCEL|REJECT|APPROVE(?:\s*(?:\+|AND)?\s*TRUST)?)\b")
 LABELS = {"submission": "0e8a16", "awaiting-confirmation": "fbca04", "awaiting-approval": "1d76db",
@@ -145,6 +151,69 @@ def defuse(text: str) -> str:
     return text.replace("<!--", "<! --")
 
 
+def public(text: str) -> str:
+    """Text for a pull request, issue or run log, which anyone may be able to read: no email addresses."""
+    return ADDRESS_RE.sub("[address hidden]", text)
+
+
+def mail_id(msg, raw: bytes) -> str:
+    """What identifies an email: its Message-ID, or all of it if it has none."""
+    return str(msg.get("Message-ID") or "") or raw.decode("latin-1")
+
+
+def fingerprint(ident: str) -> str:
+    return hashlib.sha256(ident.encode()).hexdigest()
+
+
+def received(msg) -> str:
+    """When an email was sent, so a person can find it in the mailbox."""
+    try:
+        return msg["Date"].datetime.strftime("%d %B %Y, %H:%M %z").strip()
+    except (AttributeError, TypeError, ValueError):
+        return "date unknown"
+
+
+class Originals:
+    """Finds a submission in the mailbox again from its fingerprint, to see who sent it."""
+
+    def __init__(self, imap):
+        self.imap, self.uids = imap, None
+
+    def _index(self) -> dict:
+        found = {}
+        _, data = self.imap.uid("search", None, "ALL")
+        uids = data[0].split()
+        for i in range(0, len(uids), 200):
+            _, parts = self.imap.uid("fetch", b",".join(uids[i:i + 200]).decode(),
+                                     "(UID BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)])")
+            for n, part in enumerate(parts):
+                if not isinstance(part, tuple):
+                    continue
+                after = parts[n + 1] if n + 1 < len(parts) and isinstance(parts[n + 1], bytes) else b""
+                uid = re.search(rb"\bUID (\d+)", part[0] + b" " + after)
+                if not uid:
+                    continue
+                uid = uid.group(1).decode()
+                msg = email.message_from_bytes(part[1], policy=policy.default)
+                raw = b"" if msg.get("Message-ID") else self._raw(uid)
+                # The first one wins: a later email that copies a Message-ID can't take over its event.
+                mark = fingerprint(mail_id(msg, raw))
+                if mark not in found or int(uid) < int(found[mark]):
+                    found[mark] = uid
+        return found
+
+    def _raw(self, uid: str) -> bytes:
+        _, parts = self.imap.uid("fetch", uid, "(BODY.PEEK[])")
+        return next((p[1] for p in parts if isinstance(p, tuple)), b"")
+
+    def sender(self, meta: dict) -> str:
+        """The address that sent this submission, or "" if the email is no longer in the mailbox."""
+        if self.uids is None:
+            self.uids = self._index()
+        uid = self.uids.get(meta.get("mail", ""))
+        return mailer.sender(email.message_from_bytes(self._raw(uid), policy=policy.default)) if uid else ""
+
+
 def meta_of(pr: dict, key: str) -> dict:
     """Read the bot's notes back. Only the marker that ends the text is ours; anything earlier came from the email."""
     body = (pr.get("body") or "").rstrip()
@@ -202,7 +271,7 @@ def tell(to: list[str], subject: str, body: str, **kw):
     try:
         mailer.send(to, subject, body, **kw)
     except Exception as exc:
-        print(f"::warning::couldn't email '{subject}': {str(exc)[:200]}")
+        print(f"::warning::couldn't send an email about something already done: {public(str(exc))[:200]}")
 
 
 # ---------------------------------------------------------------- new submissions
@@ -229,20 +298,20 @@ def read_submission(msg, parishes: dict):
     return event, problems, extracts, known, ai_note
 
 
-def unreadable(key: str, exc: Exception, report: list):
+def unreadable(msg, key: str, exc: Exception, report: list):
     """An email that breaks the reader would break it every time: hand it to a person instead of retrying forever."""
     report.append(f"{key}: could not be processed ({type(exc).__name__}) → issue")
     if not DRY:
         gh_file("issue", "create", "--title", f"Email could not be processed ({key})", "--label", "needs-attention",
                 body="An email in the submissions inbox couldn't be opened, so it was skipped. "
-                     f"Please look at it in the mailbox.\n\nError: `{type(exc).__name__}: {defuse(str(exc))[:300]}`\n")
+                     f"Please look at it in the mailbox (sent {received(msg)}).\n\nError: `{type(exc).__name__}`\n")
 
 
-def handle_submission(msg, key: str, parishes: dict, dioceses: dict, report: list):
+def handle_submission(msg, key: str, mark: str, parishes: dict, dioceses: dict, report: list):
     pr = find_pr(key)
     if pr:  # an earlier run got this far but the emails failed: send them now
         if pr["state"] == "OPEN" and meta_of(pr, key):
-            notify(pr["url"], meta_of(pr, key), event_on_branch(key, meta_of(pr, key)["file"]), parishes, dioceses)
+            notify(pr["url"], meta_of(pr, key), event_on_branch(key, meta_of(pr, key)["file"]), parishes, dioceses, msg)
             report.append(f"{key}: already has a pull request, emails sent again")
         else:
             report.append(f"{key}: already has a pull request, skipping")
@@ -255,17 +324,17 @@ def handle_submission(msg, key: str, parishes: dict, dioceses: dict, report: lis
     except (ImportError, OSError):
         raise  # our side (setup, network, disk), not this email: try again next run
     except Exception as exc:
-        return unreadable(key, exc, report)
+        return unreadable(msg, key, exc, report)
 
     if sum(p.startswith("Missing") for p in problems) >= 2:
         report.append(f"{key}: not readable as an event → issue")
         if not DRY:
-            notes = "\n".join(f"- {x.note}" for x in extracts)
-            gh_file("issue", "create", "--title", f"Unreadable submission: {subject}"[:100],
+            missing = "\n".join(f"- {p}" for p in problems if p.startswith("Missing"))
+            gh_file("issue", "create", "--title", f"Email could not be read as an event ({key})",
                     "--label", "needs-attention",
-                    body=f"An email to the submissions inbox couldn't be read as an event.\n\nFrom: `{addr}` "
-                         f"({why})\n\n" + "\n".join(f"- {p}" for p in problems) + (f"\n\nAttachments:\n{notes}" if notes else "")
-                         + f"\n\n```\nSubject: {subject}\n\n{body_text(msg)[:3000].replace('```', chr(39) * 3)}\n```\n")
+                    body="An email to the submissions inbox couldn't be read as an event. It isn't copied here, because "
+                         f"it may be private: please look at it in the mailbox (sent {received(msg)}).\n\n"
+                         f"Sender check: {why}\n\n{missing}\n")
         return
 
     if problems:
@@ -286,25 +355,26 @@ def handle_submission(msg, key: str, parishes: dict, dioceses: dict, report: lis
         event["poster"] = poster_path.name
     rel = path.relative_to(ROOT).as_posix()
     admins = dioceses.get(event.get("diocese", ""), {}).get("admins", [])
-    meta = {"key": key, "sender": addr, "verified": ok, "mode": mode, "parish": event.get("parish", ""),
-            "diocese": event.get("diocese", ""), "file": rel, "msgid": "".join(str(msg.get("Message-ID", "")).split()),
-            "why": why, "known": known or "", "problems": [p[:300] for p in problems],
-            "subject": subject[:150], "poster": poster_path.relative_to(ROOT).as_posix() if poster_path else ""}
+    meta = {"key": key, "mail": mark, "verified": ok, "mode": mode, "parish": event.get("parish", ""),
+            "diocese": event.get("diocese", ""), "file": rel,
+            "known": known or "", "problems": [public(p)[:300] for p in problems],
+            "poster": poster_path.relative_to(ROOT).as_posix() if poster_path else ""}
 
     status = {"self": "Waiting for the sender to reply **YES** to the preview email.",
-              "admin": f"Waiting for a diocese admin to reply **APPROVE** ({', '.join(admins) or 'no admins listed for this diocese'}). "
+              "admin": f"Waiting for a diocese admin to reply **APPROVE**{'' if admins else ' (no admins listed for this diocese)'}. "
                        "Merging here also publishes it.",
               "fix": "Something needs fixing before this can go live. Edit the file in **Files changed**, then merge."}[mode]
-    checklist = "\n".join(f"- [ ] {p[:300]}" for p in problems) or "- No problems found."
-    notes = "\n".join([f"- {x.note}" for x in extracts] + ([f"- {ai_note}"] if ai_note else [])) or "- none"
-    original = body_text(msg)[:4000].replace("```", "'''")
+    checklist = "\n".join(f"- [ ] {public(p)[:300]}" for p in problems) or "- No problems found."
+    # An attachment's file name is the sender's own text too, so leave it out.
+    notes = "\n".join([f"- {re.sub(r'(?s)^`.*`: ', f'Attachment {i}: ', x.note)}" for i, x in enumerate(extracts, 1)]
+                      + ([f"- {ai_note}"] if ai_note else [])) or "- none"
     pr_body = (f"**{event.get('title') or '(no title)'}**: {event.get('date', '?')} {event.get('time', '')}\n\n"
-               f"{status}\n\nFrom: `{addr}`, {'✅' if ok else '⚠️'} {why}"
-               f"{', listed for this parish' if known and known == event.get('parish') else ''}\n\n"
-               f"### Checks\n{checklist}\n\n### Attachments\n{notes}\n\n"
-               f"<details><summary>Original email</summary>\n\n```\nSubject: {subject}\n\n{original}\n```\n</details>\n\n")
-    pr_body = defuse(pr_body) + pack_meta(meta) + "\n"
-    title = {"self": "", "admin": "", "fix": "⚠️ "}[mode] + f"Event: {event.get('title') or subject}"[:100]
+               f"{status}\n\nSender: {'✅' if ok else '⚠️'} {why}, "
+               f"{'listed' if known and known == event.get('parish') else 'not listed'} for this parish. "
+               f"The email itself is in the submissions mailbox (sent {received(msg)}).\n\n"
+               f"### Checks\n{checklist}\n\n### Attachments\n{notes}\n\n")
+    pr_body = defuse(public(pr_body)) + pack_meta(meta) + "\n"
+    title = {"self": "", "admin": "", "fix": "⚠️ "}[mode] + f"Event: {event.get('title') or '(no title)'}"[:100]
     labels = ["submission", {"self": "awaiting-confirmation", "admin": "awaiting-approval", "fix": "needs-fixing"}[mode]]
 
     if DRY:
@@ -328,7 +398,7 @@ def handle_submission(msg, key: str, parishes: dict, dioceses: dict, report: lis
         sh("git", "checkout", "-q", "-f", "main", check=False)
 
     # If this fails, the email stays unread and the next run comes back to send it.
-    notify(url, meta, event, parishes, dioceses)
+    notify(url, meta, event, parishes, dioceses, msg)
     report.append(f"{key}: {mode} → {url}")
 
 
@@ -352,11 +422,13 @@ def already_listed(meta: dict) -> str:
             "second listing. If this is a correction, also reply CANCEL to the email about the earlier one.\n\n")
 
 
-def notify(url: str, meta: dict, event: dict, parishes: dict, dioceses: dict):
+def notify(url: str, meta: dict, event: dict, parishes: dict, dioceses: dict, msg):
     """Email the preview, approval request or 'please resend' that fits this submission."""
-    key, addr, mode, ok, why = (meta.get(k, "") for k in ("key", "sender", "mode", "verified", "why"))
+    key, mode, ok = (meta.get(k, "") for k in ("key", "mode", "verified"))
+    addr, why = mailer.sender(msg), mailer.verified(msg)[1]
+    msgid, subject = ("".join(str(msg.get("Message-ID", "")).split()), " ".join(str(msg.get("Subject", "")).split())[:150])
     admins = dioceses.get(meta["diocese"], {}).get("admins", [])
-    known, subject, problems = meta.get("known"), meta.get("subject", ""), meta.get("problems", [])
+    known, problems = meta.get("known"), meta.get("problems", [])
     preview, twin = describe(event, parishes), already_listed(meta)
     if mode == "self":
         mailer.send([addr], f"Confirm your event: {event['title']} [ref:{key}]",
@@ -364,7 +436,7 @@ def notify(url: str, meta: dict, event: dict, parishes: dict, dioceses: dict):
                     "Reply YES to publish it.\n"
                     "If something is wrong, don't reply: send a new email with the corrections instead.\n"
                     "Once it's published, you can reply CANCEL at any time to remove it.\n",
-                    in_reply_to=meta["msgid"])
+                    in_reply_to=msgid)
     elif mode == "admin":
         mailer.send(admins, f"Approve event: {event['title']} [ref:{key}]",
                     f"A new event was submitted for your diocese:\n\n{preview}\n\n{twin}"
@@ -378,7 +450,7 @@ def notify(url: str, meta: dict, event: dict, parishes: dict, dioceses: dict):
             mailer.send([addr], f"Received: {event['title']} [ref:{key}]",
                         f"Thanks, we've received your event:\n\n{preview}\n\n"
                         "It's with the diocese for approval. You'll get an email when it's published.\n",
-                        in_reply_to=meta["msgid"])
+                        in_reply_to=msgid)
     elif ok:
         mailer.send([addr], f"We couldn't read all of your event: {event.get('title') or subject} [ref:{key}]",
                     "Thanks for sending your event. Some details are missing or unclear:\n\n"
@@ -386,17 +458,17 @@ def notify(url: str, meta: dict, event: dict, parishes: dict, dioceses: dict):
                     + f"\n\nWhat we read:\n\n{preview}\n\nPlease send a new email with the details, for example:\n\n"
                       "  Title: Advent Carol Service\n  Parish: St Joseph's, Observatory\n"
                       "  Date: 13 December 2026\n  Time: 18h30\n",
-                    in_reply_to=meta["msgid"])
+                    in_reply_to=msgid)
 
 
 # ---------------------------------------------------------------- replies
-def publish(pr: dict, meta: dict, parishes: dict, report: list, note: str):
+def publish(pr: dict, meta: dict, submitter: str, report: list, note: str):
     sh(GH, "pr", "merge", str(pr["number"]), "--squash", "--delete-branch")
     report.append(f"{meta['key']}: published ({note})")
     eid = os.path.splitext(os.path.basename(meta["file"]))[0]
     link = f"{SITE_URL}/e/{eid}/" if SITE_URL else "the events site"
-    if meta.get("verified"):
-        tell([meta["sender"]], f"Published: {pr['title'].removeprefix('Event: ')} [ref:{meta['key']}]",
+    if meta.get("verified") and submitter:
+        tell([submitter], f"Published: {pr['title'].removeprefix('Event: ')} [ref:{meta['key']}]",
              f"Your event is now listed (it can take a few minutes to appear):\n\n  {link}\n\n"
              "Reply CANCEL at any time to remove it.\n")
 
@@ -415,7 +487,7 @@ def remove_published(meta: dict, report: list):
         sh("git", "push", "-q", "--force", "-u", "origin", branch)
         url = gh_file("pr", "create", "--base", "main", "--head", branch, "--label", "removal",
                       "--title", f"Remove cancelled event ({meta['key']})",
-                      body=f"Cancelled by email reply from `{meta['sender']}` or a diocese admin.")
+                      body="Cancelled by an email reply from the submitter or a diocese admin.")
         sh(GH, "pr", "merge", url.rstrip("/").rsplit("/", 1)[-1], "--squash", "--delete-branch")
     finally:
         sh("git", "checkout", "-q", "main", check=False)
@@ -430,11 +502,11 @@ def trust_sender(addr: str, parish_id: str, report: list):
     text = path.read_text(encoding="utf-8")
     m = re.search(rf"(?ms)^- id: {re.escape(parish_id)}\s*$.*?(?=^- id: |\Z)", text)
     if not m:
-        report.append(f"could not find parish {parish_id} to trust {addr}")
+        report.append(f"could not find parish {parish_id} to trust its sender")
         return
     block = m.group(0)
     if not re.fullmatch(r"[\w.+'-]+@[\w-]+(\.[\w-]+)+", addr):  # it's about to be written into a data file
-        report.append(f"not trusting {addr!r}: unusual address, add it to data/parishes.yml by hand")
+        report.append(f"not trusting the sender for {parish_id}: unusual address, add it to data/parishes.yml by hand")
         return
     if addr in re.findall(r"[\w.+'-]+@[\w.-]+", block.lower()):
         return
@@ -445,12 +517,13 @@ def trust_sender(addr: str, parish_id: str, report: list):
         new = re.sub(r"(?m)^(\s+diocese:.*)$", rf"\1\n  emails: [{addr}]", block, count=1)
     path.write_text(text[:m.start()] + new + text[m.end():], encoding="utf-8")
     sh("git", "add", "data/parishes.yml")
-    sh("git", "commit", "-q", "-m", f"Trust {addr} for {parish_id} (approved by admin)")
+    sh("git", "commit", "-q", "-m", f"Trust a sender for {parish_id} (approved by admin)")
     sh("git", "push", "-q", "origin", "main")
-    report.append(f"trusted {addr} for {parish_id}")
+    report.append(f"trusted the sender for {parish_id}")
 
 
-def handle_reply(msg, key: str, cmd: str | None, clear: bool, parishes: dict, dioceses: dict, report: list) -> bool:
+def handle_reply(msg, key: str, cmd: str | None, clear: bool, parishes: dict, dioceses: dict, report: list,
+                 originals) -> bool:
     """Returns True if the site needs rebuilding."""
     pr = find_pr(key)
     if not pr:
@@ -463,10 +536,14 @@ def handle_reply(msg, key: str, cmd: str | None, clear: bool, parishes: dict, di
     addr = mailer.sender(msg)
     ok, why = mailer.verified(msg)
     admins = [a.lower() for a in dioceses.get(meta.get("diocese", ""), {}).get("admins", [])]
-    is_submitter, is_admin = addr == meta.get("sender"), addr in admins
     if not ok:
-        report.append(f"reply {cmd} for {key} from {addr}: ignored, {why}")
+        report.append(f"reply {cmd} for {key}: ignored, {why}")
         return False
+    submitter = originals.sender(meta)
+    is_submitter, is_admin = bool(submitter) and addr == submitter, addr in admins
+    who = "a diocese admin" if is_admin else "the submitter" if is_submitter else "somebody else"
+    if not submitter:
+        report.append(f"{key}: the original email is no longer in the mailbox, so only a diocese admin can act on it")
     state = pr["state"]
     may_publish = (is_submitter and meta.get("mode") == "self") or is_admin
     if (cmd is None or not clear) and state == "OPEN" and may_publish:
@@ -476,26 +553,31 @@ def handle_reply(msg, key: str, cmd: str | None, clear: bool, parishes: dict, di
              f"If the event is right as it is, reply with just one of these: {options}.\n\n"
              "If something needs changing, send a new email (not a reply) with all the details corrected, "
              "and reply CANCEL to this one.\n")
-        report.append(f"{key}: unclear reply from {addr}, asked again")
+        report.append(f"{key}: unclear reply from {who}, asked again")
         return False
     if cmd is None or not clear:
-        report.append(f"reply to {key} from {addr} with no clear command: ignored")
+        report.append(f"reply to {key} from {who} with no clear command: ignored")
         return False
     if cmd == "YES" and state == "OPEN" and may_publish:
-        publish(pr, meta, parishes, report, f"YES from {addr}")
+        publish(pr, meta, submitter, report, f"YES from {who}")
         return True
     if cmd.startswith("APPROVE") and state == "OPEN" and is_admin:
-        if cmd == "APPROVE TRUST" and meta.get("parish"):
-            trust_sender(meta["sender"], meta["parish"], report)  # first, so that a failure here is retried
-        publish(pr, meta, parishes, report, f"{cmd} from {addr}")
+        trust = cmd == "APPROVE TRUST" and meta.get("parish")
+        if trust and submitter:
+            trust_sender(submitter, meta["parish"], report)  # first, so that a failure here is retried
+        publish(pr, meta, submitter, report, f"{cmd} from {who}")
+        if trust and not submitter:
+            tell([addr], f"Published, but sender not trusted [ref:{key}]",
+                 "The event is published. The sender couldn't be added to the parish's list, because their "
+                 "email is no longer in the mailbox. You can add their address to data/parishes.yml by hand.\n")
         return True
     if cmd == "REJECT" and state == "OPEN" and is_admin:
-        sh(GH, "pr", "close", str(pr["number"]), "--delete-branch", "--comment", f"Rejected by {addr} by email.")
-        report.append(f"{key}: rejected by {addr}")
+        sh(GH, "pr", "close", str(pr["number"]), "--delete-branch", "--comment", "Rejected by a diocese admin by email.")
+        report.append(f"{key}: rejected by {who}")
         return False
     if cmd == "CANCEL" and (is_submitter or is_admin):
         if state == "OPEN":
-            sh(GH, "pr", "close", str(pr["number"]), "--delete-branch", "--comment", f"Cancelled by {addr} by email.")
+            sh(GH, "pr", "close", str(pr["number"]), "--delete-branch", "--comment", f"Cancelled by {who} by email.")
             report.append(f"{key}: cancelled before publishing")
             tell([addr], f"Cancelled [ref:{key}]", "Done: the event won't be published.\n")
             return False
@@ -504,13 +586,21 @@ def handle_reply(msg, key: str, cmd: str | None, clear: bool, parishes: dict, di
                  "It can take a few minutes to disappear.\n")
             return True
         return False
-    report.append(f"reply {cmd} for {key} from {addr}: not allowed or nothing to do (state {state})")
+    report.append(f"reply {cmd} for {key} from {who}: not allowed or nothing to do (state {state})")
     return False
 
 
 # ---------------------------------------------------------------- main
 def main() -> int:
     import imaplib
+    needed = ("IMAP_HOST", "IMAP_USER", "IMAP_PASSWORD")
+    missing = [k for k in needed if not os.environ.get(k)]
+    if len(missing) == len(needed):
+        print("::warning::No mailbox is set up yet, so there is nothing to check. Add the IMAP_* secrets (see README.md).")
+        return 0
+    if missing:
+        print(f"::error::Mailbox settings are incomplete: {', '.join(missing)} not set.")
+        return 1
     parishes, dioceses = load_parishes(), load_dioceses()
     imap = (imaplib.IMAP4_SSL if os.environ.get("IMAP_SSL", "1") == "1" else imaplib.IMAP4)(
         os.environ["IMAP_HOST"], int(os.environ.get("IMAP_PORT", 993)))
@@ -527,7 +617,7 @@ def main() -> int:
     _, data = imap.uid("search", None, "UNSEEN")
     uids = data[0].split()
     print(f"{len(uids)} new email(s)")
-    failures, rebuild, report = 0, False, []
+    failures, rebuild, report, originals = 0, False, [], Originals(imap)
     me = mailer.from_address().lower()
     for uid in uids:
         try:
@@ -539,21 +629,22 @@ def main() -> int:
                     or msg.get("Precedence", "").lower() in ("bulk", "junk", "auto_reply"))
             ref = REF_RE.search(msg.get("Subject", ""))
             if addr == me or auto:
-                report.append(f"skipped automatic email from {addr}")
+                report.append("skipped an automatic email")
             elif ref:
                 cmd, clear = command(msg)
-                rebuild |= handle_reply(msg, ref.group(1), cmd, clear, parishes, dioceses, report)
+                rebuild |= handle_reply(msg, ref.group(1), cmd, clear, parishes, dioceses, report, originals)
             else:
-                key = hashlib.sha1((msg.get("Message-ID") or raw.decode("latin-1")).encode()).hexdigest()[:10]
-                handle_submission(msg, key, parishes, dioceses, report)
+                ident = mail_id(msg, raw)
+                key = hashlib.sha1(ident.encode()).hexdigest()[:10]
+                handle_submission(msg, key, fingerprint(ident), parishes, dioceses, report)
             if not DRY:
                 imap.uid("store", uid, "+FLAGS", "(\\Seen)")
         except Exception as exc:  # keep going; the run is marked failed at the end
             failures += 1
-            print(f"::error::email uid {uid.decode()}: {str(exc)[:500]}")
+            print(f"::error::email uid {uid.decode()}: {public(str(exc))[:500]}")
     imap.logout()
     for line in report:
-        print("- " + line)
+        print("- " + public(line))
     if rebuild and not DRY:
         # Merges made with the workflow's own token don't trigger other workflows; start the build directly.
         sh(GH, "workflow", "run", "build.yml", "--ref", "main", check=False)
